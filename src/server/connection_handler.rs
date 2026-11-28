@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::broker_core::{IngressBridge, IngressResult};
 use crate::broker_core::l2::{SessionState, BufferedFrame};
-use crate::broker_core::registry::{LocalRegistry, RouteTarget, SubscriptionSlot};
+use crate::broker_core::registry::LocalRegistry;
 use crate::broker_core::security::{
     HandshakeError, 
     HandshakeHandler, 
@@ -27,19 +27,20 @@ use crate::broker_core::security::{
 use crate::broker_core::transport::{
     create_control_channel, 
     create_egress_channel,
-    CreditCoalescer,
-    EgressRx,
-    EgressTx,
+    create_generic_channel,
+    ControlRx,
+    ControlTx,
+    ControlCommand,
     EgressCommand,
+    EgressRx,
     EndpointWriterExt,
     IPCEndpoint, 
     IPCEndpointReader,
     IPCEndpointWriter,
-    ControlRx,
-    ControlTx,
-    ControlCommand,
-    PongEcho,
     IPCFramedStream, 
+    PongEcho,
+    Receiver,
+    Sender,
     TransportError,
 };
 use crate::protocol::{
@@ -50,12 +51,16 @@ use crate::protocol::{
         AuthResponsePayload,
         CreditGrantPayload,
         ParsedDataPayload,
+        SubscribePayload,
+        UnsubscribePayload,
     },
     create_ack_frame,
     create_drop_frame,
     create_error_frame,
     utils::validate_address,
 };
+
+use super::SubscriptionBridge;
 
 struct ConnectionCleanup {
     connection_token: CancellationToken,
@@ -148,6 +153,7 @@ where
         endpoint,
         session_ctx.clone(),
         ingress_bridge,
+        local_registry,
         connection_token,
     )
     .await;
@@ -350,6 +356,7 @@ async fn run_connection_supervisor<S, B>(
     endpoint: IPCEndpoint<S>,
     session_ctx: Arc<ServerSessionContext>,
     ingress_bridge: Arc<B>,
+    local_registry: Arc<LocalRegistry>,
     connection_token: CancellationToken,
 ) -> Result<(), TransportError>
 where
@@ -366,41 +373,65 @@ where
     let (ctrl_tx, ctrl_rx) =
         create_control_channel(incoming_hot_credit, connection_token.clone());
 
-    // 2. Split endpoint into reader + writer halves.
+    // 2. Create the raw frame channel for SubscribeAck (0x22) and similar
+    //    pre-encoded frames. SubscribeAckPayload contains `Bytes` and is not
+    //    `Copy`, so it cannot go through ControlCommand (§13.5.3). Capacity
+    //    bounded by hot_credit: the client may have at most that many
+    //    Subscribe requests in-flight (§17.4), each producing one ack.
+    let raw_frame_capacity = incoming_hot_credit.get();
+    let (raw_frame_tx, raw_frame_rx) =
+        create_generic_channel::<Frame>(raw_frame_capacity, connection_token.clone());
+
+    // 3. Create the egress channel for subscription pump -> writer Data flow.
+    //    Capacity bounded by outgoing hot_credit (§13.5.3).
+    let (egress_tx, egress_rx) =
+        create_egress_channel(incoming_hot_credit, connection_token.clone());        
+
+    // 4. Create the SubscriptionBridge (per-connection). Owns binding lifecycle;
+    //    Drop on teardown cancels all binding tokens (§17.5).
+    let mut subscription_bridge = SubscriptionBridge::new(
+        Arc::clone(&local_registry),
+        egress_tx,
+        session_ctx.clone(),
+    );
+
+
+    // 5. Split endpoint into reader + writer halves.
     let (reader, writer) = endpoint.split();
 
-    // 3. Spawn the writer actor.
+    // 6. Spawn the writer actor.
     // The writer owns the sole serialization point of the outgoing
     // direction (L2 §13.2). All outbound frames — control replies from the
     // reader and (later) egress Data from the Egress Bridge — flow through
     // it, which guarantees that `session_sequence` assignment order matches
     // write order.
     let writer_ctx = Arc::clone(&session_ctx);
-
     let writer_token = connection_token.clone();
     let writer_handle = tokio::spawn(async move {
-        writer_actor(writer, ctrl_rx, writer_ctx, writer_token).await
+        writer_actor(writer, ctrl_rx, raw_frame_rx, egress_rx, writer_ctx, writer_token).await
     });
 
-    // 4. Run the reader loop inline on the supervisor task.
+    // 7. Run the reader loop inline on the supervisor task.
     // This keeps one task count lower than spawning both halves. The reader
     // is the more latency-sensitive side (it drives credit return and Ack
     // timing) so it gets the supervisor's own scheduler slot.
     let reader_result = reader_loop(
         reader,
         ctrl_tx,
+        raw_frame_tx,
         ingress_bridge,
         Arc::clone(&session_ctx),
         connection_token.clone(),
+        &mut subscription_bridge,
     ).await;
 
-    // 5. Reader has exited. Cancel the connection token to wake the writer.
+    // 8. Reader has exited. Cancel the connection token to wake the writer.
     // This is idempotent: if the reader exited because the token was
     // already cancelled (GC, peer Close), this is a no-op. If the reader
     // exited on a transport error, this is how the writer finds out.
     connection_token.cancel();
 
-    // 6. Await the writer handle and combine outcomes.
+    // 9. Await the writer handle and combine outcomes.
     // Rule: a fatal transport error in either half is reported; an `Ok(())`
     // from one half never masks an error from the other.
     match writer_handle.await {
@@ -468,6 +499,8 @@ where
 async fn writer_actor<S>(
     mut writer: IPCEndpointWriter<S>,
     mut ctrl_rx: ControlRx,
+    mut raw_frame_rx: Receiver<Frame>,
+    mut egress_rx: EgressRx,
     session_ctx: Arc<ServerSessionContext>,
     connection_token: CancellationToken,
 ) -> Result<(), TransportError>
@@ -531,6 +564,64 @@ where
                             "Control channel closed, writer exiting"
                         );
                         return Ok(());
+                    }
+                }
+            }
+            // Raw frames (SubscribeAck, etc.) — pre-encoded, non-sequenced.
+            // Goes through send_raw_frame: no session_sequence consumed, no
+            // UnackedBuffer slot reserved.
+            frame = raw_frame_rx.recv() => {
+                match frame {
+                    Some(frame) => {
+                        tracing::debug!(
+                            session_id = session_ctx.session_id(),
+                            frame_type = frame.frame_type,
+                            "Sending raw frame from reader"
+                        );
+                        if let Err(e) = writer.send_raw_frame(frame).await {
+                            tracing::error!(
+                                session_id = session_ctx.session_id(),
+                                error = %e,
+                                "Writer transport error on raw frame"
+                            );
+                            connection_token.cancel();
+                            return Err(e);
+                        }
+                    }
+                    None => {
+                        tracing::debug!(
+                            session_id = session_ctx.session_id(),
+                            "Raw frame channel closed"
+                        );
+                    }
+                }
+            }
+            // Egress Data from subscription pumps — consumes session_sequence,
+            // occupies UnackedBuffer slot.
+            egress_cmd = egress_rx.recv() => {
+                match egress_cmd {
+                    Some(EgressCommand::Data { address, messages }) => {
+                        tracing::debug!(
+                            session_id = session_ctx.session_id(),
+                            address = %String::from_utf8_lossy(&address),
+                            message_count = messages.len(),
+                            "Sending egress Data from subscription pump"
+                        );
+                        if let Err(e) = writer.send_data(address, &messages).await {
+                            tracing::error!(
+                                session_id = session_ctx.session_id(),
+                                error = %e,
+                                "Writer egress error"
+                            );
+                            connection_token.cancel();
+                            return Err(e);
+                        }
+                    }
+                    None => {
+                        tracing::debug!(
+                            session_id = session_ctx.session_id(),
+                            "Egress channel closed"
+                        );
                     }
                 }
             }
@@ -618,9 +709,11 @@ fn build_pong_frame(echo: PongEcho) -> Frame {
 async fn reader_loop<S, B>(
     mut reader: IPCEndpointReader<S>,
     ctrl: ControlTx,
+    raw_frame_tx: Sender<Frame>,
     ingress_bridge: Arc<B>,
     session_ctx: Arc<ServerSessionContext>,
     connection_token: CancellationToken,
+    subscription_bridge: &mut SubscriptionBridge,
 ) -> Result<(), TransportError>
 where
     S: AsyncRead + Unpin + Send + 'static,
@@ -661,8 +754,10 @@ where
                         if let Err(e) = dispatch_incoming_frame(
                             &frame,
                             &ctrl,
+                            &raw_frame_tx,
                             ingress_bridge.as_ref(),
                             session_ctx.as_ref(),
+                            subscription_bridge,
                         ).await {
                             tracing::error!(
                                 session_id = session_ctx.session_id(),
@@ -702,8 +797,10 @@ where
 async fn dispatch_incoming_frame<B>(
     frame: &Frame,
     ctrl: &ControlTx,
+    raw_frame_tx: &Sender<Frame>, 
     ingress_bridge: &B,
     session_ctx: &ServerSessionContext,
+    subscription_bridge: &mut SubscriptionBridge,
 ) -> Result<(), TransportError>
 where
     B: IngressBridge,
@@ -732,6 +829,12 @@ where
             );
             Ok(())
         }
+        t if t == FrameType::Subscribe as u8 => {
+            handle_subscribe_frame(frame, raw_frame_tx, subscription_bridge, session_ctx)
+        }
+        t if t == FrameType::Unsubscribe as u8 => {
+            handle_unsubscribe_frame(frame, raw_frame_tx, subscription_bridge, session_ctx)
+        }                
         _ => {
             if frame.typed_frame_type().is_none() {
                 tracing::warn!(
@@ -1102,4 +1205,82 @@ fn handle_ping_frame(
             ))
         }
     }
+}
+
+/// Handles an incoming `Subscribe` frame (0x20).
+///
+/// # Protocol flow (§17.2, §17.7)
+///
+/// 1. Decode `SubscribePayload` — malformed payload is a **fatal** protocol
+///    violation (`TransportError::Protocol`) that tears the connection down.
+/// 2. Delegate to `SubscriptionBridge::subscribe` which performs the full
+///    §17.2 validation sequence and returns a `SubscribeAck` frame. All
+///    semantic refusals (NotFound, Occupied, PermissionDenied, QuotaExceeded)
+///    are encoded inside the returned frame and are **non-fatal**.
+/// 3. Enqueue the ack frame through the raw frame channel for the writer
+///    actor to transmit. Overflow is non-fatal: the client will timeout on
+///    `subscribe_request_timeout_ms` and retry (§17.4).
+fn handle_subscribe_frame(
+    frame: &Frame,
+    raw_frame_tx: &Sender<Frame>,
+    subscription_bridge: &mut SubscriptionBridge,
+    session_ctx: &ServerSessionContext,
+) -> Result<(), TransportError> {
+    let mut payload_buf = frame.payload.clone();
+    let subscribe_payload = SubscribePayload::decode(&mut payload_buf)
+        .map_err(|e| TransportError::Protocol(e.into()))?;
+
+    tracing::debug!(
+        session_id = session_ctx.session_id(),
+        request_id = subscribe_payload.request_id,
+        "Processing Subscribe"
+    );
+
+    let ack_frame = subscription_bridge.subscribe(subscribe_payload);
+
+    // SubscribeAck через raw frame channel. Overflow is non-fatal:
+    // the client will timeout and retry (§17.4).
+    if let Err(e) = raw_frame_tx.try_send(ack_frame) {
+        tracing::warn!(
+            session_id = session_ctx.session_id(),
+            error = %e,
+            "Failed to enqueue SubscribeAck (raw frame channel full or closed)"
+        );
+    }
+
+    Ok(())
+}
+
+/// Handles an incoming `Unsubscribe` frame (0x21).
+///
+/// Same error model as Subscribe: decode failure is fatal, semantic
+/// refusals (NotSubscribed, InvalidAddress) are non-fatal and encoded
+/// in the returned SubscribeAck.
+fn handle_unsubscribe_frame(
+    frame: &Frame,
+    raw_frame_tx: &Sender<Frame>,
+    subscription_bridge: &mut SubscriptionBridge,
+    session_ctx: &ServerSessionContext,
+) -> Result<(), TransportError> {
+    let mut payload_buf = frame.payload.clone();
+    let unsubscribe_payload = UnsubscribePayload::decode(&mut payload_buf)
+        .map_err(|e| TransportError::Protocol(e.into()))?;
+
+    tracing::debug!(
+        session_id = session_ctx.session_id(),
+        request_id = unsubscribe_payload.request_id,
+        "Processing Unsubscribe"
+    );
+
+    let ack_frame = subscription_bridge.unsubscribe(unsubscribe_payload);
+
+    if let Err(e) = raw_frame_tx.try_send(ack_frame) {
+        tracing::warn!(
+            session_id = session_ctx.session_id(),
+            error = %e,
+            "Failed to enqueue SubscribeAck for Unsubscribe (raw frame channel full or closed)"
+        );
+    }
+
+    Ok(())
 }
