@@ -565,10 +565,9 @@ where
 ///
 /// # CreditGrant Snapshots (L2 §7.3, §8.5)
 ///
-/// The writer maintains local cumulative counters `total_returned_hot` and
-/// `total_returned_cold`. When the coalescer signals deferred credits, the
-/// writer drains them, increments the counters, and publishes an idempotent
-/// `CreditGrant` snapshot. CreditGrant does NOT consume `session_sequence`.
+/// The writer reads the authoritative total_returned counters from 
+/// CreditManager when the coalescer wakes it; the coalescer itself carries 
+/// no amounts (§8.4.6).
 ///
 /// # Fatal outcomes
 ///
@@ -587,19 +586,18 @@ async fn writer_actor<S>(
 where
     S: AsyncWrite + Unpin + Send + 'static,
 {
-    // Cumulative counters for CreditGrant snapshots (L2 §7.3).
-    // These are local to the writer actor and monotonically increasing.
-    let mut total_returned_hot: u64 = 0;
-    let mut total_returned_cold: u64 = 0;
+    let session_id = session_ctx.session_id();
+
+    // Last published CreditGrant totals. Snapshots are idempotent (§7.3), so
+    // re-publishing an unchanged value is legal — we only avoid pure noise.
+    let mut last_published_hot: u64 = 0;
+    let mut last_published_cold: u64 = 0;
 
     loop {
         tokio::select! {
             biased;
 
             // Shutdown: GC-driven, reader fatal, or explicit cancel.
-            //
-            // Biased: checked FIRST so that a cancelled connection does not
-            // dispatch one more command on its way out.
             _ = connection_token.cancelled() => {
                 tracing::info!(
                     session_id = session_ctx.session_id(),
@@ -654,54 +652,65 @@ where
             }
 
             _ = coalescer.notified() => {
-                let hot = coalescer.drain_hot_credits();
-                let cold = coalescer.drain_cold_credits();
+                // The coalescer carries no amounts (§8.4.6): drain the
+                // pending flags, then load the authoritative totals from
+                // the CreditManager. Increments happened at the primary
+                // outcome moments, so the snapshot can never lag behind.
+                let hot_pending = coalescer.take_pending_hot();
+                let cold_pending = coalescer.take_pending_cold();
+                let credit_manager = session_ctx.incoming_credit_manager();
                 
-                if hot > 0 {
-                    total_returned_hot += hot as u64;
-                    let watermark = session_ctx.l2_state().current_send_sequence();
-                    tracing::debug!(
-                        session_id = session_ctx.session_id(),
-                        total_returned = total_returned_hot,
-                        "Sending coalesced hot CreditGrant snapshot"
-                    );
-                    if let Err(e) = writer.send_credit_grant(
-                        CreditGrantPayload::CREDIT_TYPE_HOT,
-                        total_returned_hot,
-                        watermark,
-                        Bytes::new(),
-                    ).await {
-                        tracing::error!(
-                            session_id = session_ctx.session_id(),
-                            error = %e,
-                            "Writer failed to send CreditGrant"
+                if hot_pending {
+                    let total = credit_manager.total_returned_hot();
+                    if total != last_published_hot {
+                        last_published_hot = total;
+                        let watermark = session_ctx.l2_state().current_send_sequence();
+                        tracing::debug!(
+                            session_id,
+                            total_returned = total,
+                            "Sending hot CreditGrant snapshot"
                         );
-                        connection_token.cancel();
-                        return Err(e);
+                        if let Err(e) = writer.send_credit_grant(
+                            CreditGrantPayload::CREDIT_TYPE_HOT,
+                            total,
+                            watermark,
+                            Bytes::new(),
+                        ).await {
+                            tracing::error!(
+                                session_id,
+                                error = %e,
+                                "Writer failed to send CreditGrant"
+                            );
+                            connection_token.cancel();
+                            return Err(e);
+                        }
                     }
                 }
                 
-                if cold > 0 {
-                    total_returned_cold += cold as u64;
-                    let watermark = session_ctx.l2_state().current_send_sequence();
-                    tracing::debug!(
-                        session_id = session_ctx.session_id(),
-                        total_returned = total_returned_cold,
-                        "Sending coalesced cold CreditGrant snapshot"
-                    );
-                    if let Err(e) = writer.send_credit_grant(
-                        CreditGrantPayload::CREDIT_TYPE_COLD,
-                        total_returned_cold,
-                        watermark,
-                        Bytes::new(),
-                    ).await {
-                        tracing::error!(
-                            session_id = session_ctx.session_id(),
-                            error = %e,
-                            "Writer failed to send cold CreditGrant"
+                if cold_pending {
+                    let total = credit_manager.total_returned_cold();
+                    if total != last_published_cold {
+                        last_published_cold = total;
+                        let watermark = session_ctx.l2_state().current_send_sequence();
+                        tracing::debug!(
+                            session_id,
+                            total_returned = total,
+                            "Sending cold CreditGrant snapshot"
                         );
-                        connection_token.cancel();
-                        return Err(e);
+                        if let Err(e) = writer.send_credit_grant(
+                            CreditGrantPayload::CREDIT_TYPE_COLD,
+                            total,
+                            watermark,
+                            Bytes::new(),
+                        ).await {
+                            tracing::error!(
+                                session_id,
+                                error = %e,
+                                "Writer failed to send cold CreditGrant"
+                            );
+                            connection_token.cancel();
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -1040,7 +1049,7 @@ async fn handle_data_frame_reader(
 
             // 2a. Consume one hot credit before staging (§8.4.3).
             let credit_manager = session_ctx.incoming_credit_manager();
-            if !credit_manager.consume_hot_credit() {
+            if !credit_manager.hot().consume() {
                 tracing::warn!(
                     session_id = session_ctx.session_id(),
                     session_sequence,
@@ -1079,7 +1088,7 @@ async fn handle_data_frame_reader(
                         "Hot buffer overflow: peer exceeded the credit window (§8.6.1)"
                     );
                     // Replenish the credit we just consumed.
-                    credit_manager.replenish_hot_credit();
+                    credit_manager.hot().replenish();
                     Err(ProtocolError::UnexpectedFrame(
                         "hot buffer overflow: credit window violated".into(),
                     ).into())
@@ -1091,7 +1100,7 @@ async fn handle_data_frame_reader(
                         "Hot buffer consumer closed; tearing down"
                     );
                     // Replenish the credit we just consumed.
-                    credit_manager.replenish_hot_credit();
+                    credit_manager.hot().replenish();
                     Err(TransportError::Session(
                         "ingress dispatcher terminated".to_string(),
                     ))

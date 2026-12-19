@@ -216,15 +216,19 @@ where
             .l2_state()
             .advance_last_resolved(session_sequence);
 
-            // Return the hot credit to the local CreditManager so the server can
+        // Return the hot credit to the local CreditManager so the server can
         // accept new incoming frames. This is distinct from the CreditGrant
         // snapshot sent to the peer (§9.2, §9.4).
-        self.session_ctx.incoming_credit_manager().replenish_hot_credit();
+        self.session_ctx.incoming_credit_manager().hot().replenish();
 
-        // Signal the coalescer to publish a CreditGrant snapshot to the peer.
-        // TODO (Stage 6.3, task 9): increment the authoritative `total_returned(hot)`
-        // atomic counter here (§8.4.6).
-        self.coalescer.defer_hot_credit(1);
+        // Authoritative `total_returned(hot)` increment (§8.4.6): this IS the
+        // primary outcome moment. The counter lives in CreditManager and is
+        // read by the writer at snapshot publication time.
+        self.session_ctx.incoming_credit_manager().record_hot_return();
+
+        // Wake the writer so it publishes a fresh CreditGrant snapshot.
+        // The coalescer carries no amounts — only the wake signal.
+        self.coalescer.signal_hot_return();
 
         // Publish control command (non-blocking)
         if let Err(e) = self.ctrl_tx.try_send(ctrl_cmd) {

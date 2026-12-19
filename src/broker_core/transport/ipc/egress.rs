@@ -9,7 +9,7 @@
 
 use bytes::Bytes;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -118,13 +118,13 @@ impl EgressRx {
     }            
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct CreditCoalescer {
-    /// Accumulated hot credits to be returned to the peer.
-    deferred_hot_credits: AtomicU32,
+    /// A hot credit return is pending publication.
+    pending_hot: AtomicBool,
 
-    /// Accumulated cold credits to be returned to the peer.
-    deferred_cold_credits: AtomicU32,
+    /// A cold credit return is pending publication (Stage 10).
+    pending_cold: AtomicBool,
 
     /// Wakes the writer when a return becomes pending.
     wake: Notify,    
@@ -132,66 +132,51 @@ pub struct CreditCoalescer {
 
 impl CreditCoalescer {
     pub fn new() -> Self {
-        Self {
-            deferred_hot_credits: AtomicU32::new(0),
-            deferred_cold_credits: AtomicU32::new(0),
-            wake: Notify::new(),
-        }
+        Self::default()
     }
 
+    /// Signals that one or more hot credits were returned to the peer.
+    /// Idempotent: repeated signals before the writer drains collapse into one.
     #[inline]
-    pub fn defer_hot_credit(&self, amount: u32) {
-        if amount == 0 {
-            return;
-        }
-        self.deferred_hot_credits.fetch_add(amount, Ordering::AcqRel);
+    pub fn signal_hot_return(&self) {
+        self.pending_hot.store(true, Ordering::Release);
         self.wake.notify_one();
     }
 
+    /// Signals that one or more cold pool cells were returned (Stage 10).
     #[inline]
-    pub fn defer_cold_credit(&self, amount: u32) {
-        if amount == 0 {
-            return;
-        }
-        self.deferred_cold_credits.fetch_add(amount, Ordering::AcqRel);
+    pub fn signal_cold_return(&self) {
+        self.pending_cold.store(true, Ordering::Release);
         self.wake.notify_one();
     }
 
+    /// Atomically consumes the hot pending flag.
+    /// Returns `true` if at least one hot return happened since the previous call.
     #[inline]
-    pub fn drain_hot_credits(&self) -> u32 {
-         self.deferred_hot_credits.swap(0, Ordering::AcqRel)
-    } 
-
-    #[inline]
-    pub fn drain_cold_credits(&self) -> u32 {
-        self.deferred_cold_credits.swap(0, Ordering::AcqRel)
+    pub fn take_pending_hot(&self) -> bool {
+        self.pending_hot.swap(false, Ordering::AcqRel)
     }
 
+    /// Atomically consumes the cold pending flag.
     #[inline]
-    pub fn pending_hot_credits(&self) -> u32 {
-        self.deferred_hot_credits.load(Ordering::Acquire)
+    pub fn take_pending_cold(&self) -> bool {
+        self.pending_cold.swap(false, Ordering::AcqRel)
     }
 
-    #[inline]
-    pub fn pending_cold_credits(&self) -> u32 {
-        self.deferred_cold_credits.load(Ordering::Acquire)
-    } 
-
+    /// `true` if any return is pending publication.
     #[inline]
     pub fn has_pending(&self) -> bool {
-        self.pending_hot_credits() != 0 || self.pending_cold_credits() != 0
+        self.pending_hot.load(Ordering::Acquire)
+            || self.pending_cold.load(Ordering::Acquire)
     }
 
+    /// Waits until a return becomes pending. The future is registered by the
+    /// writer *before* dispatching outcomes, so no wake is lost.
     pub async fn notified(&self) {
-        self.wake.notified().await
-    }                             
-}
-
-impl Default for CreditCoalescer {
-    fn default() -> Self {
-        Self::new()
+        self.wake.notified().await;
     }
 }
+
 
 // ============================================================================
 // TESTS
@@ -276,59 +261,55 @@ mod tests {
     fn credit_coalescer_accumulates_and_drains() {
         let coalescer = CreditCoalescer::new();
 
-        coalescer.defer_hot_credit(5);
-        coalescer.defer_hot_credit(3);
-        assert_eq!(coalescer.pending_hot_credits(), 8);
+        coalescer.signal_hot_return();
+        coalescer.signal_hot_return(); // collapses into one flag
+        assert!(coalescer.has_pending());
 
-        let drained = coalescer.drain_hot_credits();
-        assert_eq!(drained, 8);
-        assert_eq!(coalescer.pending_hot_credits(), 0);
+        assert!(coalescer.take_pending_hot());
+        assert!(!coalescer.take_pending_hot()); // idempotent drain
+        assert!(!coalescer.has_pending());
     }
 
     #[test]
     fn credit_coalescer_separate_hot_and_cold() {
         let coalescer = CreditCoalescer::new();
 
-        coalescer.defer_hot_credit(10);
-        coalescer.defer_cold_credit(5);
+        coalescer.signal_hot_return();
+        coalescer.signal_cold_return();
 
-        assert_eq!(coalescer.drain_hot_credits(), 10);
-        assert_eq!(coalescer.drain_cold_credits(), 5);
+        assert!(coalescer.take_pending_hot());
+        assert!(coalescer.take_pending_cold());
+        assert!(!coalescer.has_pending());
     }
-
 
     #[tokio::test]
     async fn coalescer_wakes_the_writer() {
-        let coalescer = CreditCoalescer::new();
+        let coalescer = std::sync::Arc::new(CreditCoalescer::new());
 
-        // Wake-up delivered to an already-registered waiter.
-        let c = std::sync::Arc::new(coalescer);
-        let c2 = std::sync::Arc::clone(&c);
+        let c2 = std::sync::Arc::clone(&coalescer);
         let handle = tokio::spawn(async move {
             c2.notified().await;
-            c2.drain_hot_credits()
+            c2.take_pending_hot()
         });
         tokio::task::yield_now().await;
-        c.defer_hot_credit(7);
-        assert_eq!(handle.await.unwrap(), 7);
+        coalescer.signal_hot_return();
+        assert!(handle.await.unwrap());
     }
 
     #[tokio::test]
     async fn coalescer_wake_is_not_lost_when_defer_precedes_await() {
         let coalescer = CreditCoalescer::new();
-        coalescer.defer_hot_credit(1);
+        coalescer.signal_hot_return();
 
         tokio::time::timeout(std::time::Duration::from_millis(200), coalescer.notified())
             .await
             .expect("stored permit must resolve immediately");
-        assert_eq!(coalescer.drain_hot_credits(), 1);
+        assert!(coalescer.take_pending_hot());
     }
 
     #[tokio::test]
-    async fn zero_defer_does_not_wake() {
+    async fn signal_without_pending_does_not_wake() {
         let coalescer = CreditCoalescer::new();
-        coalescer.defer_hot_credit(0);
-        coalescer.defer_cold_credit(0);
         assert!(!coalescer.has_pending());
 
         let woke = tokio::time::timeout(
