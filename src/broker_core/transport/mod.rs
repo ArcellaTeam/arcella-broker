@@ -52,7 +52,9 @@ pub use channel::{
     ClaimReceiver,
     MessageSender, 
     MessageReceiver,
+    Receiver,
     RequestSender,
+    Sender,
     SendError, 
     TryRecvError,
     TrySendError,
@@ -95,4 +97,5 @@ pub use ipc::{
     IPCEndpointWriter,
     IPCFramedStream,
     UdsConnector,
+    build_pong_frame,
 };

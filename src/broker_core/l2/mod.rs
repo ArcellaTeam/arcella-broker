@@ -9,14 +9,24 @@
 
 mod credit_manager;
 mod credit_pool;
+mod ingress_dispatcher;
 mod hot_buffer;
+mod outcome_journal;
 mod session;
 mod unacked_buffer;
 
 pub use credit_manager::CreditManager;
 pub use credit_pool::CreditPool;
-pub use hot_buffer::{HotBuffer, BufferedFrame};
-pub use session::SessionState;
+pub use hot_buffer::{HotBuffer, HotBufferSender, HotBufferReceiver, BufferedFrame, TryPushError};
+pub use ingress_dispatcher::IngressDispatcher;
+pub use outcome_journal::{
+    FrameOutcome, 
+    OutcomeJournal, 
+    SharedOutcomeJournal,
+    lock_journal,
+    shared_outcome_journal,
+};
+pub use session::{IncomingClassification, SequenceGuard, SessionState};
 pub use unacked_buffer::{UnackedBuffer, UnackedBufferError};
 
 #[cfg(test)]

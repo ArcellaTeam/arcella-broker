@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use super::{SessionContext, SessionContextInner};
-use crate::broker_core::l2::{SessionState, UnackedBuffer, CreditManager, CreditPool, HotBuffer};
+use crate::broker_core::l2::{SessionState, UnackedBuffer, CreditManager, CreditPool, HotBufferSender};
 use crate::protocol::ServerLimits;
 
 /// Client-side session context.
@@ -56,14 +56,22 @@ impl ClientSessionContext {
     /// * `session_id` — the session identifier from `Welcome`.
     /// * `session_token` — the token from `Welcome`.
     /// * `limits` — the limits from `Welcome`.
-    /// * `outgoing_credits` — the credits granted to us by the server (from its `CreditGrant`).
+    /// * `hot_buffer_sender` — sender half of the HotBuffer for incoming frames.
     pub fn new(
         session_id: u64,
         session_token: [u8; 32],
         limits: ServerLimits,
+        hot_buffer_sender: Arc<HotBufferSender>,
     ) -> Self {
         // The client creates its own SessionState with an initial value of 1
         let l2_state = Arc::new(SessionState::new(1));
+
+        // L2 §8.1.1, §8.4.3: the outgoing window exists from the moment Welcome
+        // is received and equals hot_credit. CreditGrant is a reconciliation
+        // snapshot and never fills it. Seeding the pool with 0 would close the
+        // window permanently: CreditPool::new(0) also sets limit = 0, and
+        // replenish() is capped at the limit.
+        let outgoing_credits = limits.hot_credit;
 
         Self {
             inner: SessionContextInner::new(
@@ -71,7 +79,8 @@ impl ClientSessionContext {
                 session_token,
                 limits,
                 l2_state,
-                0,
+                outgoing_credits, // outgoing_credits
+                hot_buffer_sender,
             ),
         }
 
@@ -87,11 +96,6 @@ impl SessionContext for ClientSessionContext {
     fn l2_state(&self) -> &Arc<SessionState> { &self.inner.l2_state }
 
     #[inline]
-    fn grant_outgoing_credits(&self, amount: u32) {
-        self.inner.outgoing_credit_pool.grant(amount);
-    }
-
-    #[inline]
     fn outgoing_unacked_buffer(&self) -> &Arc<UnackedBuffer> {
         &self.inner.outgoing_unacked_buffer
     }
@@ -102,8 +106,8 @@ impl SessionContext for ClientSessionContext {
     }
 
     #[inline]
-    fn incoming_hot_buffer(&self) -> &Arc<HotBuffer> {
-        &self.inner.incoming_hot_buffer()
+    fn incoming_hot_buffer_sender(&self) -> &Arc<HotBufferSender> {
+        self.inner.incoming_hot_buffer_sender()
     }    
 
     #[inline]
@@ -120,4 +124,24 @@ impl SessionContext for ClientSessionContext {
 
     #[inline]
     fn touch(&self) { self.inner.touch() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker_core::l2::HotBuffer;
+
+    /// Regression: a zero-seeded outgoing pool left the window closed forever,
+    /// because in v3 CreditGrant no longer fills it (§8.4.3).
+    #[test]
+    fn outgoing_window_is_open_from_construction() {
+        let limits = ServerLimits { hot_credit: 7, ..ServerLimits::default() };
+        let (hot_tx, _hot_rx) = HotBuffer::new(limits.hot_credit as usize);
+        let ctx = ClientSessionContext::new(1, [0xBB; 32], limits, Arc::new(hot_tx));
+
+        assert_eq!(ctx.outgoing_credit_pool().available(), 7);
+        assert_eq!(ctx.outgoing_credit_pool().limit(), 7);
+        assert_eq!(ctx.outgoing_unacked_buffer().capacity(), 7);
+        assert!(ctx.can_send_data());
+    }
 }

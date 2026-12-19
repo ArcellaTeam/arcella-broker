@@ -40,12 +40,6 @@ impl CreditPool {
         }
     }
 
-    /// Grants updates the limit and additional credits.
-    pub fn grant(&self, amount: u32) {
-        self.limit.fetch_add(amount, Ordering::AcqRel);
-        self.available.fetch_add(amount, Ordering::AcqRel);
-    }    
-
     /// Attempts to atomically consume one credit.
     ///
     /// Returns `true` if the credit was successfully consumed (`available > 0`).

@@ -9,6 +9,22 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Classification of an incoming Data `session_sequence` (L2 §13.4).
+///
+/// Performed by the Frame reader *before* staging: a duplicate must never
+/// occupy a Hot Buffer slot, because it does not hold a separate slot in the
+/// peer's send window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncomingClassification {
+    /// `seq == last_received + 1` — the contiguous successor, accept it.
+    New,
+    /// `seq <= last_received` — retransmission, resolve via the outcome journal.
+    Duplicate,
+    /// `seq > last_received + 1` — a hole. On an ordered stream this is a
+    /// protocol violation by the sender, not a transport loss.
+    Gap,
+}
+
 /// State of the L2 Frame session.
 ///
 /// Manages monotonically increasing sequence numbers (`session_sequence`) for frames
@@ -24,28 +40,35 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 ///    assigning unique sequence numbers to outgoing frames. These numbers are used by
 ///    the receiver to detect losses, duplicates, and reorderings.
 ///
-/// 2. **Incoming sequence tracking**: Tracks the highest sequence number received from
-///    the peer, enabling the detection of out-of-order or duplicate frames.
+/// 2. **Incoming sequence tracking**: Tracks two independent watermarks — the contiguous
+///    prefix staged into the Hot Buffer (`last_received`, published by the Frame reader)
+///    and the prefix with a terminal outcome (`last_resolved`, published by the Ingress
+///    dispatcher). Together they detect gaps, classify duplicates, and delimit the
+///    staging interval `(last_resolved, last_received]`.
 ///
 /// # Thread Safety
 ///
 /// All operations are **lock-free** and use atomic instructions (`AtomicU64`) with
 /// appropriate memory ordering:
-/// - `Ordering::Relaxed` is used for all operations, which is safe because:
+/// - `Ordering::Relaxed` is used for the sequence counters, which is safe because:
 ///   - Sequence numbers are monotonically increasing (no need for cross-variable synchronization).
 ///   - The only requirement is atomicity of individual reads/writes, not ordering relative
 ///     to other memory operations.
+/// - The fatal latch is the exception: `mark_broken` uses `Release` and `is_broken` uses
+///   `Acquire`, so a send path observing the latch also observes the writes preceding it.
 /// - This design allows multiple tasks to concurrently generate sequence numbers or
 ///   update the last-received counter without contention.
 ///
 /// # Invariants
 ///
 /// The following invariants are maintained throughout the session lifecycle:
-/// - `last_received_sequence < next_session_sequence` (the last received is always
-///   less than the next to be sent, assuming bidirectional communication).
 /// - `next_session_sequence` is monotonically increasing (never decreases).
-/// - `last_received_sequence` is monotonically increasing (only updated when a higher
-///   sequence is received).
+/// - `last_received_sequence` is monotonically increasing (never rolls back).
+/// - `last_resolved_sequence <= last_received_sequence`: a frame is resolved only
+///   after it was staged.
+/// - The incoming and outgoing sequence spaces are **independent** (L2 v3 §12.8):
+///   no ordering relation holds between `last_received_sequence` and
+///   `next_session_sequence`.
 ///
 /// # Example
 ///
@@ -58,10 +81,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// let seq1 = session.assign_sequence().unwrap().commit(); // Returns 1, internal counter becomes 2
 /// let seq2 = session.assign_sequence().unwrap().commit(); // Returns 2, internal counter becomes 3
 ///
-/// // Receiver side: track received sequences
-/// assert!(session.update_last_received(1)); // true: new sequence
-/// assert!(!session.update_last_received(1)); // false: duplicate
-/// assert!(session.update_last_received(2)); // true: new sequence
+/// // Receiver side (Frame reader): stage a frame, then publish the watermark
+/// session.advance_last_received(1);
+/// assert_eq!(session.last_received_sequence(), 1);
+///
+/// // Dispatcher side: publish the terminal decision
+/// session.advance_last_resolved(1);
+/// assert_eq!(session.last_resolved_sequence(), 1);
 /// ```
 ///
 /// # See Also
@@ -73,13 +99,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[derive(Debug, Default)]
 pub struct SessionState {
     /// Atomic counter for the next outgoing sequence number.
-    /// Incremented by `next_sequence()` using `fetch_add`.
+    /// Incremented by `assign_sequence()` using `fetch_add`.
     next_session_sequence: AtomicU64,
 
     /// Atomic tracker for the highest received sequence number.
-    /// Updated by `update_last_received()` using `compare_exchange_weak`.
+    /// Advanced by `advance_last_received()` (`fetch_max`) on the Data path;
+    /// `update_last_received()` (CAS loop) remains for non-Data callers.
     /// Initialized to `initial_sequence - 1` to indicate "no frames received yet".
     last_received_sequence: AtomicU64,
+
+    /// Highest sequence for which the Ingress dispatcher published a terminal
+    /// outcome (L2 §4.4, §13.4.7). Frames in `(last_resolved, last_received]`
+    /// are in staging or being processed; duplicates of them are ignored.
+    last_resolved_sequence: AtomicU64,    
 
     /// Fatal latch for the outgoing direction (L2 spec §13.3).
     ///
@@ -93,6 +125,10 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    // ========================================================================
+    // Construction
+    // ========================================================================
+
     /// Creates a new session state with the specified initial sequence number.
     ///
     /// # Arguments
@@ -104,10 +140,12 @@ impl SessionState {
     /// # Initialization Semantics
     ///
     /// - `next_session_sequence` is set to `initial_sequence`. The first call to
-    ///   `next_sequence()` will return this value and increment the counter.
+    ///   `assign_sequence()` will return this value and increment the counter.
     /// - `last_received_sequence` is set to `initial_sequence.saturating_sub(1)`,
     ///   which represents "no frames received yet". This ensures that the first
     ///   received frame (with `sequence >= initial_sequence`) will be accepted.
+    /// - `last_resolved_sequence` starts at the same value: nothing is resolved
+    ///   before it is received.
     ///
     /// # Example
     ///
@@ -128,9 +166,14 @@ impl SessionState {
         Self {
             next_session_sequence: AtomicU64::new(initial_sequence),
             last_received_sequence: AtomicU64::new(initial_sequence.saturating_sub(1)),
+            last_resolved_sequence: AtomicU64::new(initial_sequence.saturating_sub(1)),
             broken: AtomicBool::new(false),
         }
     }
+
+    // ========================================================================
+    // Outgoing direction — Frame sender / Writer-task (L2 §13.1–13.3)
+    // ========================================================================
 
     /// Assigns the next outgoing sequence number and returns a commit guard.
     ///
@@ -168,20 +211,116 @@ impl SessionState {
     /// assert_eq!(session.peek_next_sequence(), 1);
     /// assert_eq!(session.peek_next_sequence(), 1); // Still 1
     ///
-    /// // next_sequence() consumes the number
+    /// // assign_sequence() consumes the number
     /// assert_eq!(session.assign_sequence().unwrap().commit(), 1); // Returns 1, counter becomes 2
     /// assert_eq!(session.assign_sequence().unwrap().commit(), 2); // Now peek returns 2
     /// ```
     #[inline]
     pub fn peek_next_sequence(&self) -> u64 {
         self.next_session_sequence.load(Ordering::Relaxed)
-    }    
+    }
+
+    /// Returns the current value of the outgoing sequence counter.
+    ///
+    /// This is the sequence number that will be assigned to the **next** outgoing frame.
+    /// It is equivalent to the value returned by the most recent call to `assign_sequence()`,
+    /// plus one.
+    ///
+    /// # Use Cases
+    ///
+    /// - **Diagnostics and logging**: Track the progress of frame transmission.
+    /// - **Session resumption**: When reconnecting after a break, the client can report
+    ///   `current_send_sequence()` to the server to synchronize state.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use arcella_broker::broker_core::l2::SessionState;
+    ///
+    /// let session = SessionState::new(1);
+    /// assert_eq!(session.current_send_sequence(), 1); // Next frame will be 1
+    ///
+    /// session.assign_sequence().unwrap().commit(); // Generates 1, counter becomes 2
+    /// assert_eq!(session.current_send_sequence(), 2); // Next frame will be 2
+    /// ```
+    #[inline]
+    pub fn current_send_sequence(&self) -> u64 {
+        self.next_session_sequence.load(Ordering::Relaxed)
+    }
+
+    // ========================================================================
+    // Incoming direction — staging watermark, Frame reader (L2 §13.4)
+    // ========================================================================
+
+    /// Classifies an incoming Data sequence against the contiguous-prefix
+    /// watermark (L2 §13.4.1–13.4.4). O(1), no allocation.
+    ///
+    /// The reader is the single producer of the incoming direction, so the
+    /// watermark cannot move between this call and [`advance_last_received`].
+    ///
+    /// [`advance_last_received`]: Self::advance_last_received
+    #[inline]
+    pub fn classify_incoming(&self, sequence: u64) -> IncomingClassification {
+        let last = self.last_received_sequence.load(Ordering::Relaxed);
+        if sequence == last.saturating_add(1) {
+            IncomingClassification::New
+        } else if sequence <= last {
+            IncomingClassification::Duplicate
+        } else {
+            IncomingClassification::Gap
+        }
+    }          
+
+    /// Publishes the contiguous-prefix watermark after a frame was staged.
+    /// Never rolls back (L2 §12.18).
+    #[inline]
+    pub fn advance_last_received(&self, sequence: u64) {
+        self.last_received_sequence.fetch_max(sequence, Ordering::Relaxed);
+    }
+
+    /// Returns the highest sequence number received from the peer.
+    ///
+    /// This value is the contiguous prefix of frames **staged** into the Hot Buffer.
+    /// It does not imply delivery: terminal decisions are tracked separately by
+    /// [`last_resolved_sequence`](Self::last_resolved_sequence). Used for:
+    ///
+    /// - **Duplicate classification**: the staging interval is
+    ///   `(last_resolved, last_received]` (§13.4.4).
+    /// - **Resume**: reported to the peer as the received watermark (§13.7).
+    ///
+    /// # Initial Value
+    ///
+    /// For a new session (created with `SessionState::new(1)`), this returns `0`,
+    /// indicating that no frames have been received yet.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use arcella_broker::broker_core::l2::SessionState;
+    ///
+    /// let session = SessionState::new(1);
+    /// assert_eq!(session.last_received_sequence(), 0); // No frames received
+    ///
+    /// session.update_last_received(1);
+    /// assert_eq!(session.last_received_sequence(), 1);
+    ///
+    /// session.update_last_received(5);
+    /// assert_eq!(session.last_received_sequence(), 5);
+    /// ```
+    #[inline]
+    pub fn last_received_sequence(&self) -> u64 {
+        self.last_received_sequence.load(Ordering::Relaxed)
+    }
 
     /// Updates the last received sequence number if the provided sequence is greater
     /// than the current value.
     ///
     /// This method is called by the L2 receiver upon successfully processing an incoming
     /// frame. It serves two purposes:
+    ///
+    /// NOTE: since L2 v3 the Data path uses [`classify_incoming`](Self::classify_incoming)
+    /// (adjacency, §13.4) followed by [`advance_last_received`](Self::advance_last_received).
+    /// This max-based helper accepts gaps and must not gate Data staging.
     ///
     /// 1. **Duplicate detection**: If the sequence is less than or equal to the current
     ///    `last_received_sequence`, it indicates a duplicate or out-of-order frame, and
@@ -251,67 +390,26 @@ impl SessionState {
         }
     }
 
-    /// Returns the current value of the outgoing sequence counter.
-    ///
-    /// This is the sequence number that will be assigned to the **next** outgoing frame.
-    /// It is equivalent to the value returned by the most recent call to `next_sequence()`,
-    /// plus one.
-    ///
-    /// # Use Cases
-    ///
-    /// - **Diagnostics and logging**: Track the progress of frame transmission.
-    /// - **Session resumption**: When reconnecting after a break, the client can report
-    ///   `current_send_sequence()` to the server to synchronize state.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use arcella_broker::broker_core::l2::SessionState;
-    ///
-    /// let session = SessionState::new(1);
-    /// assert_eq!(session.current_send_sequence(), 1); // Next frame will be 1
-    ///
-    /// session.assign_sequence().unwrap().commit(); // Generates 1, counter becomes 2
-    /// assert_eq!(session.current_send_sequence(), 2); // Next frame will be 2
-    /// ```
+    // ========================================================================
+    // Incoming direction — resolution watermark, Ingress dispatcher (L2 §13.4.7)
+    // ========================================================================
+
+    /// Advances the terminal-decision watermark. Called by the dispatcher
+    /// strictly after the outcome was recorded in the journal (§13.4.7).
     #[inline]
-    pub fn current_send_sequence(&self) -> u64 {
-        self.next_session_sequence.load(Ordering::Relaxed)
+    pub fn advance_last_resolved(&self, sequence: u64) {
+        self.last_resolved_sequence.fetch_max(sequence, Ordering::Relaxed);
+    }        
+
+    /// Returns the terminal-decision watermark of the Ingress dispatcher.
+    #[inline]
+    pub fn last_resolved_sequence(&self) -> u64 {
+        self.last_resolved_sequence.load(Ordering::Relaxed)
     }
 
-    /// Returns the highest sequence number received from the peer.
-    ///
-    /// This value represents the last successfully processed incoming frame. It is
-    /// updated by `update_last_received()` and is used for:
-    ///
-    /// - **Acknowledgment**: When sending an `Acknowledge` frame, the receiver includes
-    ///   this value to inform the sender which frames have been successfully processed.
-    /// - **Loss detection**: The sender can compare its `current_send_sequence()` with
-    ///   the peer's `last_received_sequence()` to identify unacknowledged frames.
-    ///
-    /// # Initial Value
-    ///
-    /// For a new session (created with `SessionState::new(1)`), this returns `0`,
-    /// indicating that no frames have been received yet.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use arcella_broker::broker_core::l2::SessionState;
-    ///
-    /// let session = SessionState::new(1);
-    /// assert_eq!(session.last_received_sequence(), 0); // No frames received
-    ///
-    /// session.update_last_received(1);
-    /// assert_eq!(session.last_received_sequence(), 1);
-    ///
-    /// session.update_last_received(5);
-    /// assert_eq!(session.last_received_sequence(), 5);
-    /// ```
-    #[inline]
-    pub fn last_received_sequence(&self) -> u64 {
-        self.last_received_sequence.load(Ordering::Relaxed)
-    }
+    // ========================================================================
+    // Fatal latch (L2 §13.3)
+    // ========================================================================
 
     /// Marks the session as fatally broken: the sequence space may contain a hole.
     ///
@@ -397,5 +495,58 @@ mod tests {
         assert!(s.is_broken());
         // The number is NOT rolled back.
         assert_eq!(s.current_send_sequence(), 2);
+    }
+
+    #[test]
+    fn classify_incoming_walks_the_contiguous_prefix() {
+        let s = SessionState::new(1);
+        assert_eq!(s.classify_incoming(1), IncomingClassification::New);
+        assert_eq!(s.classify_incoming(2), IncomingClassification::Gap);
+
+        s.advance_last_received(1);
+        assert_eq!(s.classify_incoming(1), IncomingClassification::Duplicate);
+        assert_eq!(s.classify_incoming(2), IncomingClassification::New);
+        assert_eq!(s.classify_incoming(3), IncomingClassification::Gap);
+    }
+
+    #[test]
+    fn watermarks_never_roll_back() {
+        let s = SessionState::new(1);
+
+        s.advance_last_received(5);
+        s.advance_last_received(3);
+        assert_eq!(s.last_received_sequence(), 5);
+
+        s.advance_last_resolved(4);
+        s.advance_last_resolved(2);
+        assert_eq!(s.last_resolved_sequence(), 4);
+    }
+
+    #[test]
+    fn staging_interval_is_visible_to_the_reader() {
+        let s = SessionState::new(1);
+        assert_eq!(s.last_resolved_sequence(), 0);
+
+        // Frames 1..=5 staged, 1..=3 resolved: (3, 5] is the staging interval,
+        // where a duplicate is ignored without consulting the journal.
+        s.advance_last_received(5);
+        s.advance_last_resolved(3);
+
+        for seq in 4..=5 {
+            assert_eq!(s.classify_incoming(seq), IncomingClassification::Duplicate);
+            assert!(s.last_resolved_sequence() < seq);
+        }
+        // At or below last_resolved the outcome journal is authoritative.
+        assert!(s.last_resolved_sequence() >= 3);
+    }
+
+    #[test]
+    fn incoming_traffic_does_not_move_the_outgoing_counter() {
+        let s = SessionState::new(1);
+        s.advance_last_received(1000);
+        s.advance_last_resolved(1000);
+
+        assert_eq!(s.current_send_sequence(), 1);
+        assert_eq!(s.assign_sequence().unwrap().commit(), 1);
     }
 }

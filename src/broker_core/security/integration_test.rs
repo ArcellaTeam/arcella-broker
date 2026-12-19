@@ -34,7 +34,7 @@ mod handshake_tests {
         test_utils::dummy_in_only_message,
     };
     use super::super::super::{
-        l2::SessionState,
+        l2::{SessionState, HotBuffer},
         transport::{
             EndpointStateAccess,
             EndpointStateExt,
@@ -149,15 +149,19 @@ mod handshake_tests {
                 "Sent AuthResult"
             );            
 
-            // 5. Send initial CreditGrant (server grants hot credits to client)
-            // Initial outgoing credits = 0, will be updated by complete_credit_exchange
+            // 5. Create HotBuffer for incoming frames
+            let (hot_buffer_sender, _hot_buffer_receiver) = HotBuffer::new(limits.hot_credit as usize);
+            let hot_buffer_sender = Arc::new(hot_buffer_sender);
+
+            // 6. Create server session context
             let session_ctx = Arc::new(ServerSessionContext::new(
                 welcome.session_id,
                 welcome.session_token,
                 limits.clone(),
                 Arc::new(SessionState::new(1)),
                 "test".to_string(),
-            ));            
+                hot_buffer_sender,
+            ));
 
             let mut endpoint = IPCEndpoint::from_authenticated_transport(transport, &session_ctx).await.expect("Credit synchronization error");
             tracing::debug!(
@@ -257,12 +261,16 @@ mod handshake_tests {
             "Received AuthResult from server"
         );        
 
-        // 5. Create ClientSessionContext
-        // Initial outgoing credits = limits.hot_credit (what server just granted us in Welcome limits)
+        // 5. Create HotBuffer for incoming frames
+        let (hot_buffer_sender, _hot_buffer_receiver) = HotBuffer::new(limits_clone.hot_credit as usize);
+        let hot_buffer_sender = Arc::new(hot_buffer_sender);
+
+        // 6. Create ClientSessionContext
         let client_ctx = Arc::new(ClientSessionContext::new(
             session_id,
             welcome.session_token,
             limits_clone.clone(),
+            hot_buffer_sender,
         ));
         let mut client_endpoint = IPCEndpoint::from_authenticated_transport(transport, &client_ctx).await.expect("Credit synchronization error");
         tracing::debug!(
@@ -297,13 +305,13 @@ mod handshake_tests {
             tracing::debug!(
                 session_id = welcome.session_id,
                 frame_type = frame.frame_type,
-                "Received frame from client"
+                "Received frame from server"
             ); 
             match FrameType::from_u8(frame.frame_type) {
                 Some(FrameType::Acknowledge) => {
                     tracing::debug!(
                         session_id = welcome.session_id,
-                        "Received Acknowledge from client"
+                        "Received Acknowledge from server"
                     ); 
                     client_endpoint.acknowledge(seq);
                     received_ack = true;    
@@ -311,13 +319,13 @@ mod handshake_tests {
                 Some(FrameType::Data) => {
                     tracing::debug!(
                         session_id = welcome.session_id,
-                        "Received Data from client"
+                        "Received Data from server"
                     ); 
                     received_data = true;    
                     client_endpoint.send_ack(1).await.unwrap();
                     tracing::debug!(
                         session_id = welcome.session_id,
-                        "Sent Acknowledge to client"
+                        "Sent Acknowledge to server"
                     ); 
                 }
                 _ => {

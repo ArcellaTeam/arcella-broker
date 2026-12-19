@@ -15,31 +15,46 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::broker_core::{IngressBridge, IngressResult};
-use crate::broker_core::l2::{SessionState, BufferedFrame};
-use crate::broker_core::registry::{LocalRegistry, RouteTarget, SubscriptionSlot};
+use crate::broker_core::l2::{
+    BufferedFrame,
+    FrameOutcome,
+    HotBuffer,
+    HotBufferReceiver,
+    IncomingClassification,
+    IngressDispatcher, 
+    SessionState,
+    SharedOutcomeJournal,
+    TryPushError,
+    lock_journal,
+    shared_outcome_journal,
+};
+use crate::broker_core::registry::LocalRegistry;
 use crate::broker_core::security::{
     HandshakeError, 
     HandshakeHandler, 
     SessionContext, 
     ServerSessionContext, 
-    SessionManager
+    SessionManager,
 };
 use crate::broker_core::transport::{
+    build_pong_frame,
     create_control_channel, 
     create_egress_channel,
+    create_generic_channel,
+    ControlRx,
+    ControlTx,
+    ControlCommand,
     CreditCoalescer,
-    EgressRx,
-    EgressTx,
     EgressCommand,
+    EgressRx,
     EndpointWriterExt,
     IPCEndpoint, 
     IPCEndpointReader,
     IPCEndpointWriter,
-    ControlRx,
-    ControlTx,
-    ControlCommand,
-    PongEcho,
     IPCFramedStream, 
+    PongEcho,
+    Receiver,
+    Sender,
     TransportError,
 };
 use crate::protocol::{
@@ -50,12 +65,16 @@ use crate::protocol::{
         AuthResponsePayload,
         CreditGrantPayload,
         ParsedDataPayload,
+        SubscribePayload,
+        UnsubscribePayload,
     },
     create_ack_frame,
     create_drop_frame,
     create_error_frame,
     utils::validate_address,
 };
+
+use super::SubscriptionBridge;
 
 struct ConnectionCleanup {
     connection_token: CancellationToken,
@@ -102,7 +121,7 @@ where
     B: IngressBridge + 'static,
 {
     // === Phase 1: Handshake ===
-    let (endpoint, session_ctx) = match perform_handshake(
+    let (endpoint, session_ctx, hot_buffer_rx) = match perform_handshake(
         stream, 
         &handshake_handler, 
         &session_manager
@@ -148,7 +167,9 @@ where
         endpoint,
         session_ctx.clone(),
         ingress_bridge,
+        local_registry,
         connection_token,
+        hot_buffer_rx,
     )
     .await;
 
@@ -163,7 +184,7 @@ async fn perform_handshake<S>(
     stream: S,
     handshake_handler: &HandshakeHandler,
     session_manager: &SessionManager,
-) -> Result<(IPCEndpoint<S>, Arc<ServerSessionContext>), TransportError>
+) -> Result<(IPCEndpoint<S>, Arc<ServerSessionContext>, HotBufferReceiver), TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -243,20 +264,31 @@ where
     }
 
     // 7. Register the session in SessionManager
-    // Create SessionState with initial sequence = 1
     let prefix_str = std::str::from_utf8(&hello.auth_data)
-        .map_err(|e| HandshakeError::InvalidSourcePrefixUtf8(e))?;
+        .map_err(HandshakeError::InvalidSourcePrefixUtf8)?;    
 
     validate_address(prefix_str)
-        .map_err(|e| HandshakeError::InvalidSourcePrefixFormat(e))?;
+        .map_err(HandshakeError::InvalidSourcePrefixFormat)?;
+    
+    // The supervisor asserts `hot_credit > 0` when sizing the control lane,
+    // and HotBuffer::new panics on zero. Reject it here, at the trust boundary.
+    if limits.hot_credit == 0 {
+        return Err(TransportError::Session(
+            "ServerLimits.hot_credit must be > 0".to_string(),
+        ));
+    }
+    let hot_capacity = limits.hot_credit as usize;
 
     let l2_state = Arc::new(SessionState::new(1));
+    let (hot_tx, hot_rx) = HotBuffer::new(hot_capacity);
+
     let session_ctx = session_manager.register_session(
         welcome.session_id,
         welcome.session_token,
         limits,
         Arc::clone(&l2_state),
         prefix_str.to_string(),
+        Arc::new(hot_tx),
     );
     
     tracing::debug!(
@@ -271,7 +303,7 @@ where
         "Credit exchange completed"
     );    
 
-    Ok((endpoint, session_ctx))
+    Ok((endpoint, session_ctx, hot_rx))
 }
 
 /// Helper function for reading frames during the handshake.
@@ -350,7 +382,9 @@ async fn run_connection_supervisor<S, B>(
     endpoint: IPCEndpoint<S>,
     session_ctx: Arc<ServerSessionContext>,
     ingress_bridge: Arc<B>,
+    local_registry: Arc<LocalRegistry>,
     connection_token: CancellationToken,
+    hot_buffer_rx: HotBufferReceiver,
 ) -> Result<(), TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -362,45 +396,113 @@ where
     // at most one Ack command.
     let incoming_hot_credit = NonZeroUsize::new(session_ctx.limits().hot_credit as usize)
         .expect("hot_credit > 0 validated at handshake");
-
     let (ctrl_tx, ctrl_rx) =
         create_control_channel(incoming_hot_credit, connection_token.clone());
 
-    // 2. Split endpoint into reader + writer halves.
+    // 2. Create the raw frame channel for SubscribeAck (0x22) and similar
+    //    pre-encoded frames. SubscribeAckPayload contains `Bytes` and is not
+    //    `Copy`, so it cannot go through ControlCommand (§13.5.3). Capacity
+    //    bounded by hot_credit: the client may have at most that many
+    //    Subscribe requests in-flight (§17.4), each producing one ack.
+    let raw_frame_capacity = incoming_hot_credit.get();
+    let (raw_frame_tx, raw_frame_rx) =
+        create_generic_channel::<Frame>(raw_frame_capacity, connection_token.clone());
+
+    // 3. Create the egress channel for subscription pump -> writer Data flow.
+    //    Capacity bounded by outgoing hot_credit (§13.5.3).
+    let outgoing_hot_credit = NonZeroUsize::new(session_ctx.limits().hot_credit as usize)
+        .expect("hot_credit > 0 validated at handshake");
+    let (egress_tx, egress_rx) = 
+        create_egress_channel(outgoing_hot_credit, connection_token.clone());
+
+    // Create the credit coalescer for batching CreditGrant returns (§13.5.2).
+    let coalescer = Arc::new(CreditCoalescer::new());        
+
+    // Shared outcome journal (§13.4.7): the dispatcher writes, the reader
+    // classifies duplicates. One instance per direction, capacity = window.
+    let outcome_journal = shared_outcome_journal(incoming_hot_credit.get());
+
+    // 4. Create the SubscriptionBridge (per-connection). Owns binding lifecycle;
+    //    Drop on teardown cancels all binding tokens (§17.5).
+    let mut subscription_bridge = SubscriptionBridge::new(
+        Arc::clone(&local_registry),
+        egress_tx,
+        session_ctx.clone(),
+    );
+
+    // 5. Split endpoint into reader + writer halves.
     let (reader, writer) = endpoint.split();
 
-    // 3. Spawn the writer actor.
+    // 6. Spawn the writer actor.
     // The writer owns the sole serialization point of the outgoing
     // direction (L2 §13.2). All outbound frames — control replies from the
     // reader and (later) egress Data from the Egress Bridge — flow through
     // it, which guarantees that `session_sequence` assignment order matches
     // write order.
     let writer_ctx = Arc::clone(&session_ctx);
-
     let writer_token = connection_token.clone();
+    let writer_coalescer = Arc::clone(&coalescer);
     let writer_handle = tokio::spawn(async move {
-        writer_actor(writer, ctrl_rx, writer_ctx, writer_token).await
+        writer_actor(
+            writer, 
+            ctrl_rx, 
+            raw_frame_rx, 
+            egress_rx, 
+            writer_ctx, 
+            writer_token,
+            writer_coalescer,
+        ).await
     });
 
-    // 4. Run the reader loop inline on the supervisor task.
+    // 7. Spawn the Ingress dispatcher — sole consumer of the Hot Buffer (§4.6).
+    // The reader no longer touches the Ingress Bridge: it only classifies the
+    // sequence number and stages the frame. All terminal outcomes, journal
+    // writes and Ack/Drop publication live here.
+    let dispatcher_handle = {
+        let dispatcher_ctx = Arc::clone(&session_ctx);
+        let dispatcher_bridge = Arc::clone(&ingress_bridge);
+        let dispatcher_ctrl = ctrl_tx.clone();
+        let dispatcher_token = connection_token.clone();
+        let dispatcher_journal = Arc::clone(&outcome_journal);
+        let dispatcher_coalescer = Arc::clone(&coalescer);
+        let session_id = session_ctx.session_id();
+        tokio::spawn(async move {
+            IngressDispatcher::new(
+                hot_buffer_rx,
+                dispatcher_bridge,
+                dispatcher_ctx,
+                dispatcher_ctrl,
+                dispatcher_token,
+                session_id,
+                dispatcher_journal,
+                dispatcher_coalescer,
+            )
+            .run()
+            .await
+        })
+    };    
+
+    // 8. Run the reader loop inline on the supervisor task.
     // This keeps one task count lower than spawning both halves. The reader
     // is the more latency-sensitive side (it drives credit return and Ack
     // timing) so it gets the supervisor's own scheduler slot.
     let reader_result = reader_loop(
         reader,
         ctrl_tx,
-        ingress_bridge,
+        raw_frame_tx,
         Arc::clone(&session_ctx),
         connection_token.clone(),
+        &mut subscription_bridge,
+        &outcome_journal,
     ).await;
 
-    // 5. Reader has exited. Cancel the connection token to wake the writer.
+    // 9. Reader has exited. Cancel the connection token to wake the writer.
     // This is idempotent: if the reader exited because the token was
     // already cancelled (GC, peer Close), this is a no-op. If the reader
     // exited on a transport error, this is how the writer finds out.
     connection_token.cancel();
 
-    // 6. Await the writer handle and combine outcomes.
+    // 9. Await the writer handle and combine outcomes.
     // Rule: a fatal transport error in either half is reported; an `Ok(())`
     // from one half never masks an error from the other.
     match writer_handle.await {
@@ -452,6 +554,7 @@ where
 ///   (Ack, Drop, Pong). See `ipc::control` for capacity and overflow rules.
 /// * `session_ctx` — for logging and, later, for egress Data dispatch.
 /// * `connection_token` — shared shutdown signal.
+/// * `coalescer` — accumulates deferred credit returns from the reader.
 ///
 /// # Loop
 ///
@@ -459,6 +562,13 @@ where
 /// token. On each command it builds the matching frame and transmits it via
 /// `EndpointWriterExt::send_raw_frame`, which enforces the negotiated size
 /// ceiling and the fatal-latch check.
+///
+/// # CreditGrant Snapshots (L2 §7.3, §8.5)
+///
+/// The writer maintains local cumulative counters `total_returned_hot` and
+/// `total_returned_cold`. When the coalescer signals deferred credits, the
+/// writer drains them, increments the counters, and publishes an idempotent
+/// `CreditGrant` snapshot. CreditGrant does NOT consume `session_sequence`.
 ///
 /// # Fatal outcomes
 ///
@@ -468,12 +578,20 @@ where
 async fn writer_actor<S>(
     mut writer: IPCEndpointWriter<S>,
     mut ctrl_rx: ControlRx,
+    mut raw_frame_rx: Receiver<Frame>,
+    mut egress_rx: EgressRx,
     session_ctx: Arc<ServerSessionContext>,
     connection_token: CancellationToken,
+    coalescer: Arc<CreditCoalescer>,
 ) -> Result<(), TransportError>
 where
     S: AsyncWrite + Unpin + Send + 'static,
 {
+    // Cumulative counters for CreditGrant snapshots (L2 §7.3).
+    // These are local to the writer actor and monotonically increasing.
+    let mut total_returned_hot: u64 = 0;
+    let mut total_returned_cold: u64 = 0;
+
     loop {
         tokio::select! {
             biased;
@@ -534,6 +652,119 @@ where
                     }
                 }
             }
+
+            _ = coalescer.notified() => {
+                let hot = coalescer.drain_hot_credits();
+                let cold = coalescer.drain_cold_credits();
+                
+                if hot > 0 {
+                    total_returned_hot += hot as u64;
+                    let watermark = session_ctx.l2_state().current_send_sequence();
+                    tracing::debug!(
+                        session_id = session_ctx.session_id(),
+                        total_returned = total_returned_hot,
+                        "Sending coalesced hot CreditGrant snapshot"
+                    );
+                    if let Err(e) = writer.send_credit_grant(
+                        CreditGrantPayload::CREDIT_TYPE_HOT,
+                        total_returned_hot,
+                        watermark,
+                        Bytes::new(),
+                    ).await {
+                        tracing::error!(
+                            session_id = session_ctx.session_id(),
+                            error = %e,
+                            "Writer failed to send CreditGrant"
+                        );
+                        connection_token.cancel();
+                        return Err(e);
+                    }
+                }
+                
+                if cold > 0 {
+                    total_returned_cold += cold as u64;
+                    let watermark = session_ctx.l2_state().current_send_sequence();
+                    tracing::debug!(
+                        session_id = session_ctx.session_id(),
+                        total_returned = total_returned_cold,
+                        "Sending coalesced cold CreditGrant snapshot"
+                    );
+                    if let Err(e) = writer.send_credit_grant(
+                        CreditGrantPayload::CREDIT_TYPE_COLD,
+                        total_returned_cold,
+                        watermark,
+                        Bytes::new(),
+                    ).await {
+                        tracing::error!(
+                            session_id = session_ctx.session_id(),
+                            error = %e,
+                            "Writer failed to send cold CreditGrant"
+                        );
+                        connection_token.cancel();
+                        return Err(e);
+                    }
+                }
+            }
+
+            // Raw frames (SubscribeAck, etc.) — pre-encoded, non-sequenced.
+            // Goes through send_raw_frame: no session_sequence consumed, no
+            // UnackedBuffer slot reserved.
+            frame = raw_frame_rx.recv() => {
+                match frame {
+                    Some(frame) => {
+                        tracing::debug!(
+                            session_id = session_ctx.session_id(),
+                            frame_type = frame.frame_type,
+                            "Sending raw frame from reader"
+                        );
+                        if let Err(e) = writer.send_raw_frame(frame).await {
+                            tracing::error!(
+                                session_id = session_ctx.session_id(),
+                                error = %e,
+                                "Writer transport error on raw frame"
+                            );
+                            connection_token.cancel();
+                            return Err(e);
+                        }
+                    }
+                    None => {
+                        tracing::debug!(
+                            session_id = session_ctx.session_id(),
+                            "Raw frame channel closed"
+                        );
+                    }
+                }
+            }
+
+            // Egress Data from subscription pumps — consumes session_sequence,
+            // occupies UnackedBuffer slot.
+            egress_cmd = egress_rx.recv() => {
+                match egress_cmd {
+                    Some(EgressCommand::Data { address, messages }) => {
+                        tracing::debug!(
+                            session_id = session_ctx.session_id(),
+                            address = %String::from_utf8_lossy(&address),
+                            message_count = messages.len(),
+                            "Sending egress Data from subscription pump"
+                        );
+                        if let Err(e) = writer.send_data(address, &messages).await {
+                            tracing::error!(
+                                session_id = session_ctx.session_id(),
+                                error = %e,
+                                "Writer egress error"
+                            );
+                            connection_token.cancel();
+                            return Err(e);
+                        }
+                    }
+                    None => {
+                        tracing::debug!(
+                            session_id = session_ctx.session_id(),
+                            "Egress channel closed"
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -582,14 +813,6 @@ where
     writer.send_raw_frame(frame).await
 }
 
-/// Builds a `Pong` frame (0x11) from a [`PongEcho`].
-///
-/// Layout per L2 spec §7.12: `original_timestamp: u64 LE` +
-/// `response_timestamp: u64 LE` + `opaque_data: [u8; 8]` = 24 bytes.
-fn build_pong_frame(echo: PongEcho) -> Frame {
-    Frame::new(FrameType::Pong as u8, Bytes::from(echo.to_bytes().to_vec()))
-}
-
 // ============================================================================
 // Reader task
 // ============================================================================
@@ -615,16 +838,17 @@ fn build_pong_frame(echo: PongEcho) -> Frame {
 /// * A transport error occurs (CRC mismatch, socket error).
 /// * A protocol violation is detected (credit overflow, malformed Ping).
 /// * `connection_token` is cancelled externally.
-async fn reader_loop<S, B>(
+async fn reader_loop<S>(
     mut reader: IPCEndpointReader<S>,
     ctrl: ControlTx,
-    ingress_bridge: Arc<B>,
+    raw_frame_tx: Sender<Frame>,
     session_ctx: Arc<ServerSessionContext>,
     connection_token: CancellationToken,
+    subscription_bridge: &mut SubscriptionBridge,
+    outcome_journal: &SharedOutcomeJournal,
 ) -> Result<(), TransportError>
 where
     S: AsyncRead + Unpin + Send + 'static,
-    B: IngressBridge + 'static,
 {
     loop {
         tokio::select! {
@@ -661,8 +885,10 @@ where
                         if let Err(e) = dispatch_incoming_frame(
                             &frame,
                             &ctrl,
-                            ingress_bridge.as_ref(),
+                            &raw_frame_tx,
                             session_ctx.as_ref(),
+                            subscription_bridge,
+                            outcome_journal,
                         ).await {
                             tracing::error!(
                                 session_id = session_ctx.session_id(),
@@ -699,18 +925,22 @@ where
     }
 }
 
-async fn dispatch_incoming_frame<B>(
+async fn dispatch_incoming_frame(
     frame: &Frame,
     ctrl: &ControlTx,
-    ingress_bridge: &B,
+    raw_frame_tx: &Sender<Frame>, 
     session_ctx: &ServerSessionContext,
-) -> Result<(), TransportError>
-where
-    B: IngressBridge,
-{
+    subscription_bridge: &mut SubscriptionBridge,
+    outcome_journal: &SharedOutcomeJournal,
+) -> Result<(), TransportError> {
     match frame.frame_type {
         t if t == FrameType::Data as u8 => {
-            handle_data_frame_reader(frame, ctrl, ingress_bridge, session_ctx).await
+            handle_data_frame_reader(
+                frame, 
+                ctrl, 
+                session_ctx, 
+                outcome_journal,
+            ).await
         }
         t if t == FrameType::Acknowledge as u8 => {
             handle_ack_frame(frame, session_ctx)
@@ -732,6 +962,12 @@ where
             );
             Ok(())
         }
+        t if t == FrameType::Subscribe as u8 => {
+            handle_subscribe_frame(frame, raw_frame_tx, subscription_bridge, session_ctx)
+        }
+        t if t == FrameType::Unsubscribe as u8 => {
+            handle_unsubscribe_frame(frame, raw_frame_tx, subscription_bridge, session_ctx)
+        }                
         _ => {
             if frame.typed_frame_type().is_none() {
                 tracing::warn!(
@@ -758,178 +994,210 @@ where
 // Per-frame handlers
 // ============================================================================
 
-/// Handles an incoming `Data` frame with credit enforcement.
+/// Handles an incoming `Data` frame in the reader task.
 ///
-/// # Algorithm
+/// # Responsibilities (L2 v3)
 ///
-/// 1. Parse the Data payload (zero-copy extraction of `address` and
-///    `messages_raw`).
-/// 2. Duplicate check via `SessionState::update_last_received`. Duplicates
-///    are Ack'd without consuming a credit or calling the Ingress Bridge.
-/// 3. Attempt to consume one hot credit from `CreditManager`.
-/// 4. If no credits are available → send `Drop` (reason `buffer_overflow`)
-///    via the control queue and return a protocol error.
-/// 5. Pass `(address, messages_raw)` to the Ingress Bridge.
-/// 6. Replenish the hot credit and send `Ack` on `Accepted`; send `Drop`
-///    with the matching reason on `Rejected`.
+/// The reader does exactly three things:
+/// 1. Classifies the sequence number (New/Duplicate/Gap).
+/// 2. Consumes a hot credit.
+/// 3. Pushes the frame into the Hot Buffer.
 ///
-/// # Thread safety
+/// Terminal outcomes (Ack/Drop), bridge invocation, and credit replenishment
+/// are the dispatcher's job. This separation prevents double-processing.
 ///
-/// `CreditManager` uses atomic CAS operations, so this function is safe to
-/// call from the reader task while the writer task concurrently observes
-/// the same counters.
-async fn handle_data_frame_reader<B>(
+/// # Errors
+///
+/// - `Protocol(UnexpectedFrame)`: sequence gap detected (§13.4.3).
+/// - `Protocol(UnexpectedFrame)`: hot credit exhausted (peer violated window).
+/// - `Protocol(UnexpectedFrame)`: Hot Buffer full (capacity = credit window violated).
+async fn handle_data_frame_reader(
     frame: &Frame,
     ctrl: &ControlTx,
-    ingress_bridge: &B,
     session_ctx: &ServerSessionContext,
-) -> Result<(), TransportError>
-where
-    B: IngressBridge,
-{
-    // 1. Parse the Data payload (zero-copy).
+    outcome_journal: &SharedOutcomeJournal,
+) -> Result<(), TransportError> {
+    // 1. Parse the Data payload (zero-copy extraction of address + messages_raw).
     let mut payload_buf = frame.payload.clone();
     let parsed = ParsedDataPayload::decode(&mut payload_buf)
         .map_err(|e| TransportError::Protocol(e.into()))?;
 
     let session_sequence = parsed.session_sequence;
-    let address = parsed.address.clone();
+    let state = session_ctx.l2_state();
 
     tracing::debug!(
         session_id = session_ctx.session_id(),
         session_sequence,
-        address = %String::from_utf8_lossy(&address),
+        address = %String::from_utf8_lossy(&parsed.address),
         messages_raw_len = parsed.messages_raw.len(),
         "Received Data frame"
     );
 
-    // 2. Duplicate check.
-    let is_new_frame = session_ctx.l2_state().update_last_received(session_sequence);
-    if !is_new_frame {
+    // 2. Classify the sequence number (L2 §13.4).
+    match state.classify_incoming(session_sequence) {
+        IncomingClassification::New => {
+            // New frame: stage it into the Hot Buffer.
+
+            // 2a. Consume one hot credit before staging (§8.4.3).
+            let credit_manager = session_ctx.incoming_credit_manager();
+            if !credit_manager.consume_hot_credit() {
+                tracing::warn!(
+                    session_id = session_ctx.session_id(),
+                    session_sequence,
+                    "Client violated credit protocol (no hot credits available)"
+                );
+                // Send Drop with reason = buffer_overflow (1).
+                ctrl.try_send(ControlCommand::Drop {
+                    sequence: session_sequence,
+                    reason: 1,
+                })
+                .map_err(|e| TransportError::Session(format!(
+                    "Control queue error on Drop (fatal until §13.6): {:?}", e
+                )))?;
+                return Err(ProtocolError::UnexpectedFrame(
+                    "Client exceeded hot credit limit".into(),
+                ).into());
+            }
+
+            // 2b. Push into Hot Buffer (§8.6).
+            let buffered = BufferedFrame {
+                session_sequence,
+                address: parsed.address.clone(),
+                messages_raw: parsed.messages_raw.clone(),
+            };
+
+            match session_ctx.incoming_hot_buffer_sender().try_push(buffered) {
+                Ok(()) => {
+                    // Watermark advances ONLY after successful staging (§13.4.7).
+                    state.advance_last_received(session_sequence);
+                    Ok(())
+                }
+                Err(TryPushError::Full) => {
+                    tracing::error!(
+                        session_id = session_ctx.session_id(),
+                        session_sequence,
+                        "Hot buffer overflow: peer exceeded the credit window (§8.6.1)"
+                    );
+                    // Replenish the credit we just consumed.
+                    credit_manager.replenish_hot_credit();
+                    Err(ProtocolError::UnexpectedFrame(
+                        "hot buffer overflow: credit window violated".into(),
+                    ).into())
+                }
+                Err(TryPushError::Closed) => {
+                    tracing::info!(
+                        session_id = session_ctx.session_id(),
+                        session_sequence,
+                        "Hot buffer consumer closed; tearing down"
+                    );
+                    // Replenish the credit we just consumed.
+                    credit_manager.replenish_hot_credit();
+                    Err(TransportError::Session(
+                        "ingress dispatcher terminated".to_string(),
+                    ))
+                }
+            }
+        }
+
+        IncomingClassification::Duplicate => {
+            // Duplicate: classify via outcome journal (§13.4.4).
+            handle_duplicate_data(
+                session_sequence,
+                ctrl,
+                state,
+                outcome_journal,
+                session_ctx,
+            )
+        }
+
+        IncomingClassification::Gap => {
+            // Sequence gap: fatal protocol violation (§13.4.3).
+            tracing::error!(
+                session_id = session_ctx.session_id(),
+                session_sequence,
+                expected = state.last_received_sequence() + 1,
+                "Sequence hole on an ordered stream (§13.4.3)"
+            );
+            Err(ProtocolError::UnexpectedFrame(format!(
+                "sequence hole: got {}, expected {}",
+                session_sequence,
+                state.last_received_sequence() + 1
+            )).into())
+        }
+    }
+}
+
+/// Handles a duplicate Data frame per the §13.4.4 classification table.
+///
+/// # Classification Order (first match wins)
+///
+/// 1. **Staging**: `last_resolved < seq <= last_received` — frame is in the
+///    Hot Buffer or being processed by the dispatcher. Ignore (no Ack yet).
+///
+/// 2. **Cold custody** (Stage 10, not implemented yet): frame is in a cold
+///    cell. Ignore.
+///
+/// 3. **Journal evidence**: look up the outcome in the journal.
+///    - `Delivered` → re-send `Ack` (idempotent).
+///    - `Dropped { reason }` → re-send `Drop` with original reason (idempotent).
+///    - `None` → ignore (no evidence of prior processing).
+///
+/// # Important
+///
+/// Ack without proof of delivery is **forbidden** (§13.4.5). A duplicate
+/// must never be acknowledged speculatively.
+fn handle_duplicate_data(
+    session_sequence: u64,
+    ctrl: &ControlTx,
+    state: &SessionState,
+    outcome_journal: &SharedOutcomeJournal,
+    session_ctx: &ServerSessionContext,
+) -> Result<(), TransportError> {
+    // 1. Staging: last_resolved < seq <= last_received.
+    if session_sequence > state.last_resolved_sequence() {
         tracing::debug!(
             session_id = session_ctx.session_id(),
             session_sequence,
-            "Duplicate or out-of-order Data frame received. Sending Ack without processing."
+            "Duplicate still staged; ignored (§13.4.4)"
         );
-        // We MUST ack it so the client can free its UnackedBuffer slot,
-        // but we DO NOT consume a credit and DO NOT pass it to the Ingress Bridge.
-        ctrl.try_send(ControlCommand::Ack { sequence: session_sequence })
-            .map_err(|e| TransportError::Session(
-                format!("Control queue error on Ack (fatal until §13.6): {:?}", e)
-            ))?;
         return Ok(());
     }
 
-    // 3. Attempt to consume hot credit.
-    let credit_manager = session_ctx.incoming_credit_manager();
-    if !credit_manager.consume_hot_credit() {
-        // Protocol violation: client sent Data without available credit.
-        tracing::warn!(
-            session_id = session_ctx.session_id(),
-            session_sequence,
-            "Client violated credit protocol (no hot credits available)"
-        );
+    // 2. Cold custody — Stage 10. Not implemented yet.
 
-        // Send Drop frame with reason = buffer_overflow (1).
-        ctrl.try_send(ControlCommand::Drop { sequence: session_sequence, reason: 1 })
-            .map_err(|e| TransportError::Session(
-                format!("Control queue error on Drop (fatal until §13.6): {:?}", e)
-            ))?;
+    // 3. Journal evidence.
+    let evidence = lock_journal(outcome_journal)
+        .lookup(session_sequence);
 
-        return Err(ProtocolError::UnexpectedFrame("Client exceeded hot credit limit".into()).into());
-    }
-
-    // 4. Try to push to hot buffer.
-    let buffered_frame = BufferedFrame {
-        session_sequence,
-        address: address.clone(),
-        messages_raw: parsed.messages_raw.clone(),
-    };
-
-    let hot_buffer = session_ctx.incoming_hot_buffer();
-    if !hot_buffer.try_push(buffered_frame).await {
-        // Hot buffer full — backpressure.
-        credit_manager.replenish_hot_credit(); // Return the credit.
-        tracing::warn!(
-            session_id = session_ctx.session_id(),
-            session_sequence,
-            "Hot buffer full"
-        );
-        let _ = ctrl.try_send(ControlCommand::Drop {
-            sequence: session_sequence,
-            reason: 1,
-        });
-        return Err(ProtocolError::UnexpectedFrame("Hot buffer full".into()).into());
-    }
-
-    // 5. Frame accepted into hot buffer.
-    // Credit remains consumed (will be replenished after processing).
-    let hot_buffer_len = session_ctx.incoming_hot_buffer().len().await;
-    tracing::debug!(
-        session_id = session_ctx.session_id(),
-        session_sequence,
-        hot_buffer_len,
-        "Frame pushed to hot buffer, credit remains consumed"
-    );
-
-    // 6. Process the frame via the Ingress Bridge.
-    let ingress_result = ingress_bridge
-        .process(&address, &parsed.messages_raw, session_ctx)
-        .await;
-
-    match ingress_result {
-        IngressResult::Accepted => {
-            credit_manager.replenish_hot_credit();
-
-            // TODO: get frame from hot buffer by session_sequence, not FIFO
-            let _msg = hot_buffer.pop().await;
-
-            let hot_buffer_len = session_ctx.incoming_hot_buffer().len().await;
+    match evidence {
+        Some(FrameOutcome::Delivered) => {
+            // Re-send Ack (idempotent, no credit consumed).
             ctrl.try_send(ControlCommand::Ack { sequence: session_sequence })
-                .map_err(|e| TransportError::Session(
-                    format!("Control queue error on Ack (fatal until §13.6): {:?}", e)
-                ))?;
-
-            tracing::debug!(
-                session_id = session_ctx.session_id(),
-                session_sequence,
-                hot_available = credit_manager.hot_available(),
-                hot_buffer_len,
-                "Data frame processed successfully, credit replenished"
-            );
-            Ok(())
+                .map_err(|e| TransportError::Session(format!(
+                    "Control queue error on duplicate Ack: {:?}", e
+                )))?;
         }
-        IngressResult::AddressBlocked => {
-            credit_manager.replenish_hot_credit();
-            let _ = hot_buffer.pop().await;
-
+        Some(FrameOutcome::Dropped { reason }) => {
+            // Re-send Drop with original reason (idempotent, no credit consumed).
+            ctrl.try_send(ControlCommand::Drop {
+                sequence: session_sequence,
+                reason,
+            })
+            .map_err(|e| TransportError::Session(format!(
+                "Control queue error on duplicate Drop: {:?}", e
+            )))?;
+        }
+        None => {
+            // No evidence → ignore. Ack without proof is forbidden (§13.4.5).
             tracing::warn!(
                 session_id = session_ctx.session_id(),
                 session_sequence,
-                "Address blocked, cold pool not implemented; frame dropped"
+                "Duplicate with no journal evidence; ignored (§13.4.4)"
             );
-
-            ctrl.try_send(ControlCommand::Drop { sequence: session_sequence, reason: 1 })
-                .map_err(|e| TransportError::Session(
-                    format!("Control queue error on Drop (fatal until §13.6): {:?}", e)
-                ))?;
-
-            Ok(())
-        }
-        IngressResult::Rejected(reason) => {
-            tracing::warn!(
-                session_id = session_ctx.session_id(),
-                session_sequence,
-                reason = %reason,
-                "Ingress Bridge rejected frame, credit remains consumed"
-            );
-            ctrl.try_send(ControlCommand::Drop { sequence: session_sequence, reason: 2 })
-                .map_err(|e| TransportError::Session(
-                    format!("Control queue error on Drop (fatal until §13.6): {:?}", e)
-                ))?;
-            Err(ProtocolError::UnexpectedFrame(reason).into())
         }
     }
+
+    Ok(())
 }
 
 /// Handles an incoming `Acknowledge` frame (0x03).
@@ -1013,9 +1281,16 @@ fn handle_drop_frame(
 
 /// Handles an incoming `CreditGrant` frame (0x02).
 ///
-/// Hot grants are applied to `outgoing_credit_pool` via
-/// `SessionContext::grant_outgoing_credits`. Cold grants are logged for now
-/// (Stage 10 will route them into the cold pool).
+/// Per L2 §7.3 and §13.1, CreditGrant is an **idempotent cumulative snapshot**
+/// that does NOT consume `session_sequence` and does NOT affect the sender's window.
+///
+/// The receiver applies it as `applied_returned = max(applied_returned, total_returned)`
+/// for reconciliation and diagnostics purposes only. The sender's window is
+/// determined by `hot_credit − UnackedBuffer.len()` (L2 §8.1.1, §8.4.3).
+///
+/// This handler does NOT:
+/// - Call `update_last_received` (CreditGrant is not part of the sequence space)
+/// - Call `grant_outgoing_credits` (window is not gated by CreditGrant)
 fn handle_credit_grant_frame(
     frame: &Frame,
     session_ctx: &ServerSessionContext,
@@ -1023,32 +1298,26 @@ fn handle_credit_grant_frame(
     let mut payload_buf = frame.payload.clone();
     match CreditGrantPayload::decode(&mut payload_buf) {
         Ok(cg) => {
-            let is_new = session_ctx.l2_state().update_last_received(cg.session_sequence);
-            if !is_new {
-                tracing::debug!(
-                    session_id = session_ctx.session_id(),
-                    seq = cg.session_sequence,
-                    "Duplicate CreditGrant received, ignoring"
-                );
-                return Ok(());
-            }
+            // CreditGrant is an idempotent snapshot. Log it for diagnostics.
+            // Future: track applied_returned = max(applied_returned, total_returned)
+            // and detect conservativeness violations (§7.3 invariants).
 
             match cg.credit_type {
                 CreditGrantPayload::CREDIT_TYPE_HOT => {
-                    session_ctx.grant_outgoing_credits(cg.credit_amount);
                     tracing::debug!(
                         session_id = session_ctx.session_id(),
-                        credit_amount = cg.credit_amount,
+                        total_returned = cg.total_returned,
+                        reference_sequence = cg.reference_sequence,
                         address = %String::from_utf8_lossy(&cg.address),
-                        "Received hot CreditGrant from peer"
+                        "Received hot CreditGrant snapshot from peer"
                     );
                 }
                 CreditGrantPayload::CREDIT_TYPE_COLD => {
                     tracing::debug!(
-                        session_id = session_ctx.session_id(),
-                        credit_amount = cg.credit_amount,
+                        total_returned = cg.total_returned,
+                        reference_sequence = cg.reference_sequence,
                         address = %String::from_utf8_lossy(&cg.address),
-                        "Received cold CreditGrant from peer (not yet implemented)"
+                        "Received cold CreditGrant snapshot from peer (not yet implemented)"
                     );
                 }
                 _ => {
@@ -1102,4 +1371,82 @@ fn handle_ping_frame(
             ))
         }
     }
+}
+
+/// Handles an incoming `Subscribe` frame (0x20).
+///
+/// # Protocol flow (§17.2, §17.7)
+///
+/// 1. Decode `SubscribePayload` — malformed payload is a **fatal** protocol
+///    violation (`TransportError::Protocol`) that tears the connection down.
+/// 2. Delegate to `SubscriptionBridge::subscribe` which performs the full
+///    §17.2 validation sequence and returns a `SubscribeAck` frame. All
+///    semantic refusals (NotFound, Occupied, PermissionDenied, QuotaExceeded)
+///    are encoded inside the returned frame and are **non-fatal**.
+/// 3. Enqueue the ack frame through the raw frame channel for the writer
+///    actor to transmit. Overflow is non-fatal: the client will timeout on
+///    `subscribe_request_timeout_ms` and retry (§17.4).
+fn handle_subscribe_frame(
+    frame: &Frame,
+    raw_frame_tx: &Sender<Frame>,
+    subscription_bridge: &mut SubscriptionBridge,
+    session_ctx: &ServerSessionContext,
+) -> Result<(), TransportError> {
+    let mut payload_buf = frame.payload.clone();
+    let subscribe_payload = SubscribePayload::decode(&mut payload_buf)
+        .map_err(|e| TransportError::Protocol(e.into()))?;
+
+    tracing::debug!(
+        session_id = session_ctx.session_id(),
+        request_id = subscribe_payload.request_id,
+        "Processing Subscribe"
+    );
+
+    let ack_frame = subscription_bridge.subscribe(subscribe_payload);
+
+    // SubscribeAck через raw frame channel. Overflow is non-fatal:
+    // the client will timeout and retry (§17.4).
+    if let Err(e) = raw_frame_tx.try_send(ack_frame) {
+        tracing::warn!(
+            session_id = session_ctx.session_id(),
+            error = %e,
+            "Failed to enqueue SubscribeAck (raw frame channel full or closed)"
+        );
+    }
+
+    Ok(())
+}
+
+/// Handles an incoming `Unsubscribe` frame (0x21).
+///
+/// Same error model as Subscribe: decode failure is fatal, semantic
+/// refusals (NotSubscribed, InvalidAddress) are non-fatal and encoded
+/// in the returned SubscribeAck.
+fn handle_unsubscribe_frame(
+    frame: &Frame,
+    raw_frame_tx: &Sender<Frame>,
+    subscription_bridge: &mut SubscriptionBridge,
+    session_ctx: &ServerSessionContext,
+) -> Result<(), TransportError> {
+    let mut payload_buf = frame.payload.clone();
+    let unsubscribe_payload = UnsubscribePayload::decode(&mut payload_buf)
+        .map_err(|e| TransportError::Protocol(e.into()))?;
+
+    tracing::debug!(
+        session_id = session_ctx.session_id(),
+        request_id = unsubscribe_payload.request_id,
+        "Processing Unsubscribe"
+    );
+
+    let ack_frame = subscription_bridge.unsubscribe(unsubscribe_payload);
+
+    if let Err(e) = raw_frame_tx.try_send(ack_frame) {
+        tracing::warn!(
+            session_id = session_ctx.session_id(),
+            error = %e,
+            "Failed to enqueue SubscribeAck for Unsubscribe (raw frame channel full or closed)"
+        );
+    }
+
+    Ok(())
 }

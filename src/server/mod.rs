@@ -24,6 +24,7 @@ mod subscription_bridge;
 
 pub use listener::run_listener;
 pub use connection_handler::handle_connection;
+pub use subscription_bridge::SubscriptionBridge;
 
 #[cfg(test)]
 mod integration_test;

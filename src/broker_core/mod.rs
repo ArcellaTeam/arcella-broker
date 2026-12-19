@@ -7,6 +7,8 @@
 // This file may not be copied, modified, or distributed
 // except according to those terms.
 
+#![forbid(unsafe_code)]
+
 mod ingress_bridge;
 
 pub mod l2;

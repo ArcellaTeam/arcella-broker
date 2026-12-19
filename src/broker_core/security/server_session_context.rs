@@ -16,7 +16,7 @@ use crate::broker_core::l2::{
     UnackedBuffer, 
     CreditManager, 
     CreditPool, 
-    HotBuffer,
+    HotBufferSender,
 };
 use crate::protocol::ServerLimits;
 
@@ -65,14 +65,21 @@ impl ServerSessionContext {
         limits: ServerLimits,
         l2_state: Arc<SessionState>,
         source_prefix: String,
+        hot_buffer_sender: Arc<HotBufferSender>,
     ) -> Self {
+        // Symmetric to the client: the server's outgoing window is its own
+        // hot_credit, not a grant from the peer (§8.1.1, §13.7). Without this
+        // the egress path (subscription pumps -> writer.send_data) is dead.
+        let outgoing_credits = limits.hot_credit;
+
         Self {
             inner: SessionContextInner::new(
                 session_id,
                 session_token,
                 limits,
                 l2_state,
-                0,
+                outgoing_credits,
+                hot_buffer_sender,
             ),
             source_prefix,
             cancellation_token: CancellationToken::new(),
@@ -94,11 +101,6 @@ impl SessionContext for ServerSessionContext {
     fn l2_state(&self) -> &Arc<SessionState> { &self.inner.l2_state }
 
     #[inline]
-    fn grant_outgoing_credits(&self, amount: u32) {
-        self.inner.outgoing_credit_pool.grant(amount);
-    }
-
-    #[inline]
     fn outgoing_unacked_buffer(&self) -> &Arc<UnackedBuffer> {
         &self.inner.outgoing_unacked_buffer
     }
@@ -109,8 +111,8 @@ impl SessionContext for ServerSessionContext {
     }
 
     #[inline]
-    fn incoming_hot_buffer(&self) -> &Arc<HotBuffer> {
-        &self.inner.incoming_hot_buffer()
+    fn incoming_hot_buffer_sender(&self) -> &Arc<HotBufferSender> {
+        self.inner.incoming_hot_buffer_sender()
     }    
 
     #[inline]
@@ -127,4 +129,28 @@ impl SessionContext for ServerSessionContext {
 
     #[inline]
     fn touch(&self) { self.inner.touch() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker_core::l2::HotBuffer;
+
+    #[test]
+    fn outgoing_window_is_open_from_construction() {
+        let limits = ServerLimits { hot_credit: 7, ..ServerLimits::default() };
+        let (hot_tx, _hot_rx) = HotBuffer::new(limits.hot_credit as usize);
+        let ctx = ServerSessionContext::new(
+            1,
+            [0xAA; 32],
+            limits,
+            Arc::new(SessionState::new(1)),
+            "test:prefix".to_string(),
+            Arc::new(hot_tx),
+        );
+
+        assert_eq!(ctx.outgoing_credit_pool().available(), 7);
+        assert_eq!(ctx.outgoing_unacked_buffer().capacity(), 7);
+        assert!(ctx.can_send_data());
+    }
 }
