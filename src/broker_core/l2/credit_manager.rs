@@ -56,6 +56,12 @@ pub struct CreditManager {
     /// peer for the whole session (unit: cell, §7.3). Monotonic.
     /// Always 0 until the cold path lands in Stage 10.
     total_returned_cold: AtomicU64,
+
+    /// Last applied incoming hot `CreditGrant` total (§7.3 max-based rule).
+    applied_returned_hot: AtomicU64,
+
+    /// Last applied incoming cold `CreditGrant` total (Stage 10).
+    applied_returned_cold: AtomicU64,
 }
 
 impl CreditManager {
@@ -69,6 +75,8 @@ impl CreditManager {
             cold: CreditPool::new(limits.cold_credit),
             total_returned_hot: AtomicU64::new(0),
             total_returned_cold: AtomicU64::new(0),
+            applied_returned_hot: AtomicU64::new(0),
+            applied_returned_cold: AtomicU64::new(0),
         }
     }
 
@@ -116,6 +124,71 @@ impl CreditManager {
     pub fn total_returned_cold(&self) -> u64 {
         self.total_returned_cold.load(Ordering::Relaxed)
     }
+
+   // ── CreditGrant application (§7.3, §8.4.6) ───────────────
+
+    /// Applies an incoming `CreditGrant` from the peer.
+    ///
+    /// Returns `Ok(())` when the grant is accepted (including when it is
+    /// stale/duplicate and simply ignored). Returns `Err(reason)` when the
+    /// grant violates the conservativeness bounds (§7.3 invariants):
+    ///
+    /// * `total_returned > last_sent_sequence` — the peer claims to have
+    ///   returned more credits than we ever assigned; a protocol violation.
+    ///
+    /// * `total_returned < applied_returned` — out-of-order snapshot;
+    ///   ignored without touching `applied_returned` (the max-based rule).
+    ///
+    /// The sender's outgoing window is NOT affected — it is determined by
+    /// `hot_credit − UnackedBuffer.len()` (§8.1.1, §8.4.3), not by grants.
+    pub fn apply_credit_grant(
+        &self,
+        credit_type: u8,
+        total_returned: u64,
+        last_sent_sequence: u64,
+    ) -> Result<(), &'static str> {
+        use std::sync::atomic::Ordering;
+
+        // Conservativeness bound (§7.3): the peer cannot have returned more
+        // than we ever assigned.
+        if total_returned > last_sent_sequence {
+            return Err("total_returned exceeds last_sent_sequence");
+        }
+
+        match credit_type {
+            crate::protocol::payloads::CreditGrantPayload::CREDIT_TYPE_HOT => {
+                let applied = self.applied_returned_hot.load(Ordering::Relaxed);
+                if total_returned < applied {
+                    // Stale / out-of-order snapshot — ignore silently.
+                    return Ok(());
+                }
+                // max-based application: idempotent under reorder/duplicate.
+                self.applied_returned_hot.fetch_max(total_returned, Ordering::Relaxed);
+                Ok(())
+            }
+            crate::protocol::payloads::CreditGrantPayload::CREDIT_TYPE_COLD => {
+                let applied = self.applied_returned_cold.load(Ordering::Relaxed);
+                if total_returned < applied {
+                    return Ok(());
+                }
+                self.applied_returned_cold.fetch_max(total_returned, Ordering::Relaxed);
+                Ok(())
+            }
+            _ => Err("unknown credit_type"),
+        }
+    }
+
+    /// Last applied hot `CreditGrant` total (diagnostics / reconciliation).
+    #[inline]
+    pub fn applied_returned_hot(&self) -> u64 {
+        self.applied_returned_hot.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Last applied cold `CreditGrant` total (Stage 10).
+    #[inline]
+    pub fn applied_returned_cold(&self) -> u64 {
+        self.applied_returned_cold.load(std::sync::atomic::Ordering::Relaxed)
+    }    
 }
 
 #[cfg(test)]

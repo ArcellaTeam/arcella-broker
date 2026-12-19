@@ -1291,61 +1291,64 @@ fn handle_drop_frame(
 /// Handles an incoming `CreditGrant` frame (0x02).
 ///
 /// Per L2 §7.3 and §13.1, CreditGrant is an **idempotent cumulative snapshot**
-/// that does NOT consume `session_sequence` and does NOT affect the sender's window.
+/// that does NOT consume `session_sequence` and does NOT affect the sender's
+/// outgoing window. The sender's window is determined by
+/// `hot_credit − UnackedBuffer.len()` (L2 §8.1.1, §8.4.3).
 ///
-/// The receiver applies it as `applied_returned = max(applied_returned, total_returned)`
-/// for reconciliation and diagnostics purposes only. The sender's window is
-/// determined by `hot_credit − UnackedBuffer.len()` (L2 §8.1.1, §8.4.3).
+/// This handler enforces the §7.3 conservativeness bounds:
+/// * `total_returned <= last_sent_sequence` — violation is fatal.
+/// * `total_returned < applied_returned` — stale snapshot, ignored.
 ///
-/// This handler does NOT:
-/// - Call `update_last_received` (CreditGrant is not part of the sequence space)
-/// - Call `grant_outgoing_credits` (window is not gated by CreditGrant)
+/// The `applied_returned` watermark is advanced via `fetch_max`, making
+/// reorder and duplicate reception idempotent.
 fn handle_credit_grant_frame(
     frame: &Frame,
     session_ctx: &ServerSessionContext,
 ) -> Result<(), TransportError> {
     let mut payload_buf = frame.payload.clone();
-    match CreditGrantPayload::decode(&mut payload_buf) {
-        Ok(cg) => {
-            // CreditGrant is an idempotent snapshot. Log it for diagnostics.
-            // Future: track applied_returned = max(applied_returned, total_returned)
-            // and detect conservativeness violations (§7.3 invariants).
+    let cg = CreditGrantPayload::decode(&mut payload_buf)
+        .map_err(|e| TransportError::Protocol(e.into()))?;
 
-            match cg.credit_type {
-                CreditGrantPayload::CREDIT_TYPE_HOT => {
-                    tracing::debug!(
-                        session_id = session_ctx.session_id(),
-                        total_returned = cg.total_returned,
-                        reference_sequence = cg.reference_sequence,
-                        address = %String::from_utf8_lossy(&cg.address),
-                        "Received hot CreditGrant snapshot from peer"
-                    );
-                }
-                CreditGrantPayload::CREDIT_TYPE_COLD => {
-                    tracing::debug!(
-                        total_returned = cg.total_returned,
-                        reference_sequence = cg.reference_sequence,
-                        address = %String::from_utf8_lossy(&cg.address),
-                        "Received cold CreditGrant snapshot from peer (not yet implemented)"
-                    );
-                }
-                _ => {
-                    tracing::warn!(
-                        session_id = session_ctx.session_id(),
-                        credit_type = cg.credit_type,
-                        "Unknown credit_type in CreditGrant frame"
-                    );
-                }
-            }
+    // last_sent_sequence = the highest sequence we have assigned so far.
+    // current_send_sequence is the NEXT value to be assigned, so the last
+    // actually-assigned value is current − 1 (saturating for the pre-send state).
+    let last_sent = session_ctx
+        .l2_state()
+        .current_send_sequence()
+        .saturating_sub(1);
+
+    let credit_manager = session_ctx.incoming_credit_manager();
+
+    match credit_manager.apply_credit_grant(cg.credit_type, cg.total_returned, last_sent) {
+        Ok(()) => {
+            tracing::debug!(
+                session_id = session_ctx.session_id(),
+                credit_type = cg.credit_type,
+                total_returned = cg.total_returned,
+                reference_sequence = cg.reference_sequence,
+                address = %String::from_utf8_lossy(&cg.address),
+                "Applied CreditGrant snapshot"
+            );
             Ok(())
         }
-        Err(e) => {
+        Err(reason) => {
+            // Conservativeness violation: the peer is out of spec. Tear the
+            // connection down deterministically — §15.3 expects
+            // `credit_conservativeness_violations` metric, emitted here as a
+            // tracing::error until Stage 9 wires up the metrics exporter.
             tracing::error!(
                 session_id = session_ctx.session_id(),
-                error = %e,
-                "Failed to decode CreditGrant frame"
+                credit_type = cg.credit_type,
+                total_returned = cg.total_returned,
+                last_sent_sequence = last_sent,
+                reason,
+                "CreditGrant conservativeness violation (§7.3)"
             );
-            Err(TransportError::Protocol(e.into()))
+            Err(TransportError::Protocol(
+                ProtocolError::UnexpectedFrame(
+                    format!("credit grant conservativeness: {}", reason),
+                ),
+            ))
         }
     }
 }
