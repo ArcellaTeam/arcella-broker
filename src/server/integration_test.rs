@@ -14,11 +14,12 @@ mod tests {
     use std::sync::Arc;
     use tempfile::tempdir;
     use tokio::net::UnixStream;
-    use tokio::time::{sleep, Duration};
+    use tokio::time::{Duration, Instant, sleep, timeout, timeout_at};
     use tokio::sync::Mutex;
 
     use crate::broker_core::{
         IngressBridge,
+        l2::{HotBuffer, HotBufferReceiver},
         registry::LocalRegistry,
         security::{HandshakeHandler, SessionManager, ClientSessionContext},
         transport::{
@@ -118,7 +119,7 @@ mod tests {
     /// Returns `IPCEndpoint` and the received `WelcomePayload` (with `session_id` and `limits`).
     async fn client_handshake(
         socket_path: &Path,
-    ) -> anyhow::Result<(IPCEndpoint<UnixStream>, WelcomePayload)> {
+    ) -> anyhow::Result<(IPCEndpoint<UnixStream>, WelcomePayload, HotBufferReceiver)> {
         let connector = UdsConnector::new(socket_path);
         let stream = connector.connect().await?;
 
@@ -171,10 +172,12 @@ mod tests {
         );        
 
         // Phase 2: create the endpoint AFTER successful authentication
-        let client_ctx = Arc::new(ClientSessionContext::new(
+        let (hot_tx, hot_rx) = HotBuffer::new(welcome.limits.hot_credit as usize);
+        let client_ctx: Arc<ClientSessionContext> = Arc::new(ClientSessionContext::new(
             welcome.session_id,
             welcome.session_token,
             welcome.limits.clone(),
+            Arc::new(hot_tx),
         ));
 
 
@@ -183,8 +186,59 @@ mod tests {
             &client_ctx,
         ).await.expect("Credit synchronization error");
 
-        Ok((endpoint, welcome))
+        Ok((endpoint, welcome, hot_rx))
     }
+
+    /// Handshake over a bare transport, without building an `IPCEndpoint`.
+    ///
+    /// Needed by tests that drive `session_sequence` manually: `send_raw_frame`
+    /// refuses Data, so a malformed sequence can only be injected this way.
+    /// The initial CreditGrant exchange is done here because the server waits
+    /// for the peer's snapshot right after AuthResult (§9.1).
+    async fn raw_handshake(
+        socket_path: &Path,
+    ) -> (IPCFramedStream<UnixStream>, WelcomePayload) {
+        let connector = UdsConnector::new(socket_path);
+        let stream = connector.connect().await.unwrap();
+        let mut transport = IPCFramedStream::new(stream);
+
+        let hello = HelloPayload {
+            protocol_version: L2_PROTOCOL_VERSION,
+            client_id: Bytes::from("test-client"),
+            algorithm: 0x00,
+            auth_data: Bytes::from("test"),
+            capabilities: 0,
+        };
+        transport.send(Frame::new(FrameType::Hello as u8, hello.encode())).await.unwrap();
+
+        let welcome_frame = transport.recv().await.unwrap().unwrap();
+        assert_eq!(welcome_frame.frame_type, FrameType::Welcome as u8);
+        let welcome = WelcomePayload::decode(&mut welcome_frame.payload.clone()).unwrap();
+
+        let auth_response = AuthResponsePayload {
+            session_id: welcome.session_id,
+            client_nonce: [0xCC; 32],
+            response: Bytes::new(),
+        };
+        transport.send(Frame::new(FrameType::AuthResponse as u8, auth_response.encode()))
+            .await.unwrap();
+
+        let auth_result_frame = transport.recv().await.unwrap().unwrap();
+        let auth_result =
+            AuthResultPayload::decode(&mut auth_result_frame.payload.clone()).unwrap();
+        assert_eq!(auth_result.status, 0);
+
+        // Initial snapshot: total_returned = 0. Anything above last_sent_sequence
+        // (still 0 here) violates the §7.3 boundary.
+        let cg = CreditGrantPayload::hot(0, 0, Bytes::new());
+        transport.send(Frame::new(FrameType::CreditGrant as u8, cg.encode().unwrap()))
+            .await.unwrap();
+
+        let server_cg = transport.recv().await.unwrap().unwrap();
+        assert_eq!(server_cg.frame_type, FrameType::CreditGrant as u8);
+
+        (transport, welcome)
+    }    
 
     // =========================================================================
     // Tests
@@ -210,7 +264,7 @@ mod tests {
         assert_eq!(session_manager.active_sessions_count(), 0);
 
         // The client connects and completes the handshake
-        let (endpoint, welcome) = client_handshake(&socket_path).await.unwrap();
+        let (endpoint, welcome, _hot_rx) = client_handshake(&socket_path).await.unwrap();
         tracing::info!(
             session_id = welcome.session_id,
             "Client handshake completed"
@@ -309,7 +363,7 @@ mod tests {
         let config = fast_test_config(socket_path.clone());
 
         let (server, server_handle) = spawn_test_server(config).await;
-        let (mut endpoint, welcome) = client_handshake(&socket_path).await.unwrap();
+        let (mut endpoint, welcome, _hot_rx) = client_handshake(&socket_path).await.unwrap();
         let session_id = welcome.session_id;
 
         // The session is active
@@ -348,7 +402,7 @@ mod tests {
         let (server, server_handle) = spawn_test_server(config).await;
 
         // First connection
-        let (endpoint1, welcome1) = client_handshake(&socket_path).await.unwrap();
+        let (endpoint1, welcome1, _hot_rx1) = client_handshake(&socket_path).await.unwrap();
         let session_id_1 = welcome1.session_id;
 
         // Explicitly close the first connection
@@ -357,7 +411,7 @@ mod tests {
         sleep(Duration::from_millis(150)).await;
 
         // Second connection
-        let (_, welcome2) = client_handshake(&socket_path).await.unwrap();
+        let (_, welcome2, _hot_rx2) = client_handshake(&socket_path).await.unwrap();
         let session_id_2 = welcome2.session_id;
 
         // session_ids must be different and monotonically increasing
@@ -399,7 +453,7 @@ mod tests {
         let (server, server_handle) = spawn_test_server(Arc::new(config)).await;
 
         // 1. The client connects and completes the handshake
-        let (mut endpoint, welcome) = client_handshake(&socket_path).await.unwrap();
+        let (mut endpoint, welcome, _hot_rx) = client_handshake(&socket_path).await.unwrap();
         
         // Verify that the client received the correct limit from the server
         assert_eq!(welcome.limits.hot_credit, 2);
@@ -456,9 +510,8 @@ mod tests {
     /// - Server sends initial CreditGrant with hot_credit = 2 after handshake.
     /// - Client sends 2 Data frames (consuming all credits).
     /// - Server processes both and sends Ack (replenishing credits).
-    /// - Client sends 3rd frame (credits replenished, so it succeeds).
-    /// - If client tries to send without waiting for Ack (violating protocol),
-    ///   server sends Drop and closes connection.
+    /// - Client receives Ack (frees buffer slot) and CreditGrant (replenishes send credits).
+    /// - Client can send 3rd frame successfully.
     #[tokio::test]
     async fn test_server_credit_enforcement() {
         init_tracing("info");
@@ -480,7 +533,7 @@ mod tests {
         };
 
         let (server, server_handle) = spawn_test_server(Arc::new(config)).await;
-        let (mut endpoint, welcome) = client_handshake(&socket_path).await.unwrap();
+        let (mut endpoint, welcome, _hot_rx) = client_handshake(&socket_path).await.unwrap();
         
         assert_eq!(welcome.limits.hot_credit, 2);
         assert_eq!(endpoint.unacked_buffer().capacity(), 2);
@@ -499,40 +552,85 @@ mod tests {
         // Client buffer is now full (2 frames in-flight)
         assert_eq!(endpoint.in_flight_count(), 2);
 
-        // === Phase 2: Server processes and sends Ack ===
-        // Server should process both frames and send Ack for each
-        // This replenishes the credits on the server side
+        // === Phase 2: Server processes and returns credits ===
+        // With CreditCoalescer, server sends:
+        //   1. Ack for seq1 (non-sequenced)
+        //   2. Ack for seq2 (non-sequenced)  
+        //   3. CreditGrant(hot=2) (sequenced, coalesced)
+        // IPCEndpoint auto-consumes CreditGrant internally to replenish outgoing pool.
+        // We must receive exactly 2 Acks. CreditGrant may or may not surface depending
+        // on whether IPCEndpoint filters it completely.
         
-        // Receive Ack for seq1
-        let ack1_frame = endpoint.recv().await.unwrap().unwrap();
-        assert_eq!(ack1_frame.frame_type, FrameType::Acknowledge as u8);
-        let mut ack1_payload = ack1_frame.payload.clone();
-        let ack1_seq = ack1_payload.get_u64_le();
-        assert_eq!(ack1_seq, seq1);
+        let mut acks_received = 0u32;
+        let deadline = Instant::now() + Duration::from_secs(5);
         
-        // Client acknowledges the Ack (frees local buffer slot)
-        endpoint.acknowledge(seq1);
-        assert_eq!(endpoint.in_flight_count(), 1);
-
-        // Receive Ack for seq2
-        let ack2_frame = endpoint.recv().await.unwrap().unwrap();
-        assert_eq!(ack2_frame.frame_type, FrameType::Acknowledge as u8);
-        let mut ack2_payload = ack2_frame.payload.clone();
-        let ack2_seq = ack2_payload.get_u64_le();
-        assert_eq!(ack2_seq, seq2);
+        while acks_received < 2 {
+            let frame = timeout_at(deadline, endpoint.recv())
+                .await
+                .expect("Timed out waiting for Acks/CreditGrants")
+                .expect("Connection closed")
+                .expect("No frame received");
+            
+            match frame.frame_type {
+                t if t == FrameType::Acknowledge as u8 => {
+                    let mut payload = frame.payload.clone();
+                    let ack_seq = payload.get_u64_le();
+                    
+                    if ack_seq == seq1 || ack_seq == seq2 {
+                        endpoint.acknowledge(ack_seq);
+                        acks_received += 1;
+                    } else {
+                        panic!("Received Ack for unknown sequence: {}", ack_seq);
+                    }
+                }
+                t if t == FrameType::CreditGrant as u8 => {
+                    // IPCEndpoint should auto-process this, but if it surfaces here,
+                    // just log and continue — it means our outgoing credits are replenished.
+                    tracing::debug!("Received explicit CreditGrant (auto-processed by endpoint)");
+                }
+                other => {
+                    panic!("Unexpected frame type during credit enforcement test: 0x{:02x}", other);
+                }
+            }
+        }
         
-        endpoint.acknowledge(seq2);
-        assert_eq!(endpoint.in_flight_count(), 0);
+        assert_eq!(endpoint.in_flight_count(), 0, "All slots must be freed after Acks");
 
-        // === Phase 3: Send 3rd frame (credits replenished, should succeed) ===
-        let seq3 = endpoint.send_data(address.clone(), &[msg.clone()]).await.unwrap();
-        assert_eq!(endpoint.in_flight_count(), 1);
+        // === Phase 3: Send 3rd frame (credits replenished via coalesced CreditGrant) ===
+        // If coalescer failed to return credits, this will hang or error.
+        let seq3_result = timeout(
+            Duration::from_secs(2),
+            endpoint.send_data(address.clone(), &[msg.clone()])
+        ).await;
+        
+        let seq3 = seq3_result
+            .expect("Timed out on 3rd send — likely missing CreditGrant from coalescer")
+            .expect("3rd send failed");
 
-        // Receive Ack for seq3
-        let ack3_frame = endpoint.recv().await.unwrap().unwrap();
-        assert_eq!(ack3_frame.frame_type, FrameType::Acknowledge as u8);
-        endpoint.acknowledge(seq3);
-        assert_eq!(endpoint.in_flight_count(), 0);
+        // Receive final Ack for seq3.
+        // The coalescer may have left a CreditGrant in the socket buffer from Phase 2,
+        // or it may send a new one asynchronously. We must skip all grants and wait
+        // strictly for the Acknowledge of seq3.
+        loop {
+            let final_frame = timeout(Duration::from_secs(2), endpoint.recv())
+                .await
+                .expect("Timed out waiting for final Ack")
+                .expect("Connection closed")
+                .expect("No frame");
+                
+            if final_frame.frame_type == FrameType::CreditGrant as u8 {
+                tracing::debug!("Skipping leftover/intermediate CreditGrant in Phase 3");
+                continue;
+            }
+            
+            assert_eq!(final_frame.frame_type, FrameType::Acknowledge as u8);
+            let mut final_payload = final_frame.payload.clone();
+            assert_eq!(final_payload.get_u64_le(), seq3);
+            break;
+        }
+        
+        endpoint.acknowledge(seq3);           
+        assert_eq!(endpoint.in_flight_count(), 0, "All slots must be freed after final Ack");
 
         tracing::info!("Server credit enforcement test passed");
 
@@ -615,7 +713,7 @@ mod tests {
             AuthResultPayload::decode(&mut auth_result_frame.payload.clone()).unwrap();
         assert_eq!(auth_result.status, 0);
 
-        let cg = CreditGrantPayload::hot(1, Bytes::new(), welcome.limits.hot_credit);
+        let cg = CreditGrantPayload::hot(1, 1, Bytes::new());
         transport.send(Frame::new(FrameType::CreditGrant as u8, cg.encode().unwrap()))
             .await.unwrap();
 
@@ -630,7 +728,7 @@ mod tests {
             Bytes::from("payload"),
         );
 
-        for seq in 2..=6 {
+        for seq in 1..=5 {
             let messages = [msg.clone()];
             let payload = DataPayload::new(seq, address.clone(), &messages);
             transport.send(Frame::new(FrameType::Data as u8, payload.encode().unwrap()))
@@ -657,26 +755,43 @@ mod tests {
                     assert_eq!(reason, 1, "Reason should be 1 (buffer_overflow)");
                     dropped.push(seq);
                 }
+                t if t == FrameType::CreditGrant as u8 => {
+                    // Expected: coalescer returns credits for processed/blocked frames.
+                    // Raw transport doesn't track these, just log and continue.
+                    tracing::debug!("Received CreditGrant (expected with coalescer)");
+                }                
                 _ => panic!("Unexpected frame type: 0x{:02x}", frame.frame_type),
             }
         }
 
-        assert_eq!(acked, vec![2, 3], "Only the first two frames reach L3");
-        assert_eq!(dropped, vec![4, 5, 6], "Blocked frames must be Dropped explicitly");
+        assert_eq!(acked, vec![1, 2], "Only the first two frames reach L3");
+        assert_eq!(dropped, vec![3, 4, 5], "Blocked frames must be Dropped explicitly");
 
         // === Credits were returned on Drop: the session is still usable ===
         bridge_clone.switch_to_accept();
 
         let messages = [msg.clone()];
-        let payload = DataPayload::new(7, address.clone(), &messages);
+        let payload = DataPayload::new(6, address.clone(), &messages);
         transport.send(Frame::new(FrameType::Data as u8, payload.encode().unwrap()))
             .await.unwrap();
 
-        let ack = transport.recv().await.unwrap()
-            .expect("session must survive a blocked address");
-        assert_eq!(ack.frame_type, FrameType::Acknowledge as u8);
-        let mut ack_payload = ack.payload.clone();
-        assert_eq!(ack_payload.get_u64_le(), 7);
+        // Receive Ack or CreditGrant until we get the Ack for seq 7
+        loop {
+            let frame = transport.recv().await.unwrap()
+                .expect("session must survive a blocked address");
+            
+            if frame.frame_type == FrameType::Acknowledge as u8 {
+                let mut ack_payload = frame.payload.clone();
+                if ack_payload.get_u64_le() == 6 {
+                    break;
+                }
+            } else if frame.frame_type == FrameType::CreditGrant as u8 {
+                // Skip intermediate grants
+                continue;
+            } else {
+                panic!("Expected Ack for seq 7 or CreditGrant, got 0x{:02x}", frame.frame_type);
+            }
+        }        
 
         assert_eq!(server.session_manager().active_sessions_count(), 1);
 
@@ -721,7 +836,7 @@ mod tests {
         let bridge_clone = Arc::clone(&ingress_bridge);
         
         let (server, server_handle) = spawn_test_server_with_bridge(Arc::new(config), ingress_bridge).await;
-        let (endpoint, welcome) = client_handshake(&socket_path).await.unwrap();
+        let (endpoint, welcome, _hot_rx) = client_handshake(&socket_path).await.unwrap();
         
         assert_eq!(welcome.limits.hot_credit, 5);
         assert_eq!(endpoint.unacked_buffer().capacity(), 5);
@@ -759,7 +874,7 @@ mod tests {
                     | Err(TransportError::Protocol(_)) => {
                         // Backpressure: buffer full or no credits. Release lock and wait.
                         drop(ep);
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        sleep(Duration::from_millis(1)).await;
                     }
                     Err(e) => {
                         panic!("Unexpected error during send: {:?}", e);
@@ -774,7 +889,7 @@ mod tests {
         let receiver_task = tokio::spawn(async move {
             loop {
                 let mut ep = endpoint_recv.lock().await;
-                let recv_result = tokio::time::timeout(
+                let recv_result = timeout(
                     Duration::from_millis(100),
                     ep.recv()
                 ).await;
@@ -805,7 +920,7 @@ mod tests {
         });
 
         // Give client time to hit the backpressure limit
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        sleep(Duration::from_millis(200)).await;
         
         let sent_so_far = sent_count.load(std::sync::atomic::Ordering::SeqCst);
         // Client should be blocked by hot_credit limit (5), server is too slow to send Acks
@@ -893,7 +1008,7 @@ mod tests {
         let config = fast_test_config(socket_path.clone());
         let (server, server_handle) = spawn_test_server(config).await;
 
-        let (mut endpoint, _welcome) = client_handshake(&socket_path).await.unwrap();
+        let (mut endpoint, _welcome, _hot_rx) = client_handshake(&socket_path).await.unwrap();
 
         // 0x55 is not a known FrameType discriminant.
         endpoint.send_raw_frame(Frame::new(0x55, Bytes::from("future"))).await.unwrap();

@@ -96,7 +96,7 @@
 //! | 2 | **Assignment order == write order** — `assign_sequence()`, `UnackedBuffer::push` and the socket write form one critical section inside a single `&mut self` call. | L2 §13.2 |
 //! | 3 | **Everything that can fail happens before assignment** — credits, buffer capacity, address/count validation and the payload size gate are all pre-flight. | L2 §13.3 |
 //! | 4 | **Fatal after assignment** — any failure past the point of no return drops the `SequenceGuard`, latching `SessionState::broken`. Rollback of slot/credit is resource hygiene, never recovery. | L2 §13.3 |
-//! | 5 | **Only `Data` occupies the credit window** — `UnackedBuffer.len() <= hot_credit` is the O(1) memory guarantee. `CreditGrant` consumes a sequence number but no slot. | L2 §8.4, §13.1 |
+//! | 5 | **Only `Data` occupies the credit window** — `UnackedBuffer.len() <= hot_credit` is the O(1) memory guarantee. `CreditGrant` is an idempotent snapshot that does not consume a sequence number. | L2 §8.4, §13.1 |
 //!
 //! # Known limitations (tracked separately)
 //!
@@ -214,9 +214,21 @@ fn frame_too_large(kind: &str, encoded_len: usize, ceiling: u32) -> TransportErr
 
 /// Frame types that consume `session_sequence` (L2 §13.1). They MUST go through
 /// `assign_sequence()` and can never be emitted via `send_raw_frame`.
+///
+/// Per L2 §13.1, **only `Data` (0xfe) consumes `session_sequence`**.
+/// `CreditGrant` is an idempotent cumulative snapshot and does NOT consume a
+/// sequence number.
 #[inline]
 fn consumes_sequence(frame_type: u8) -> bool {
-    frame_type == FrameType::Data as u8 || frame_type == FrameType::CreditGrant as u8
+    frame_type == FrameType::Data as u8
+}
+
+/// Builds a `Pong` frame (0x11) from a [`PongEcho`].
+///
+/// Layout per L2 spec §7.12: `original_timestamp: u64 LE` +
+/// `response_timestamp: u64 LE` + `opaque_data: [u8; 8]` = 24 bytes.
+pub fn build_pong_frame(echo: PongEcho) -> Frame {
+    Frame::new(FrameType::Pong as u8, Bytes::from(echo.to_bytes().to_vec()))
 }
 
 // ============================================================================
@@ -225,7 +237,7 @@ fn consumes_sequence(frame_type: u8) -> bool {
 
 /// Latches the session as broken when a non-sequenced write is cancelled.
 ///
-/// `Ack`/`Drop`/`Pong` carry no `SequenceGuard`, but `FramedWrite::send` is
+/// `Ack`/`Drop`/`Pong`/`CreditGrant` carry no `SequenceGuard`, but `FramedWrite::send` is
 /// still feed + flush: dropping the future mid-flush leaves a partial frame
 /// on the wire. This guard extends the `latch_broken` contract from the error
 /// path to the cancellation path (L2 §13.3).
@@ -480,7 +492,7 @@ pub trait EndpointWriter: EndpointStateAccess + Send {
 ///
 /// | Method | Frame Type | Consumes seq | Buffered |
 /// |--------|------------|:------------:|:--------:|
-/// | `send_credit_grant` | `CreditGrant` (0x02) | yes | no |
+/// | `send_credit_grant` | `CreditGrant` (0x02) | no | no |
 /// | `send_ack` | `Acknowledge` (0x03) | no | no |
 /// | `send_drop` | `Drop` (0x04) | no | no |
 /// | `send_data` | `Data` (0xfe) | yes | yes |
@@ -495,37 +507,39 @@ pub trait EndpointWriter: EndpointStateAccess + Send {
 pub trait EndpointWriterExt: EndpointWriter {
     /// Sends a CreditGrant frame to the peer.
     ///
-    /// Consumes a `session_sequence` but is never acknowledged or buffered
-    /// (L2 §13.1). It must therefore pass through the same serialization point
-    /// as Data — which it does, since both require `&mut self`.
+    /// **Does NOT consume a `session_sequence`** (L2 §13.1). CreditGrant is an
+    /// idempotent cumulative snapshot of returned credits, used for reconciliation
+    /// and diagnostics. The sender's window is NOT affected by this frame.
     ///
     /// # Arguments
     ///
-    /// * `address` — Target address (empty `Bytes` for global credits).
     /// * `credit_type` — `CREDIT_TYPE_HOT` or `CREDIT_TYPE_COLD`.
-    /// * `credit_amount` — Number of credits being granted.
-    ///
-    /// # Returns
-    ///
-    /// The `session_sequence` assigned to this frame.
+    /// * `total_returned` — Cumulative counter of returned credits (monotonic).
+    /// * `reference_sequence` — Diagnostic watermark at grant formation.
+    /// * `address` — Target address (empty `Bytes` for global/session-level credits).
     fn send_credit_grant(
         &mut self,
-        address: Bytes,
         credit_type: u8,
-        credit_amount: u32,
-    ) -> impl Future<Output = Result<u64, TransportError>> + Send {
+        total_returned: u64,
+        reference_sequence: u64,
+        address: Bytes,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
         async move {
             // 0. Fatal latch (no sequence consumed).
             ensure_sendable(self.session())?;
 
-            // 1. Pre-flight validation BEFORE assignment: address length + exact size.
-            //    `session_sequence` is a placeholder here and is patched below.
-            let mut payload = CreditGrantPayload::new(0, address, credit_type, credit_amount);
+            // 1. Pre-flight validation BEFORE encoding.
+            let payload = CreditGrantPayload::new(
+                credit_type,
+                total_returned,
+                reference_sequence,
+                address,
+            );
             let encoded_len = payload
                 .validate()
                 .map_err(|e| TransportError::Protocol(PayloadError::from(e).into()))?;
 
-            // 2. Size gate: keeps FrameCodec::encode infallible past the counter move.
+            // 2. Size gate: keeps FrameCodec::encode infallible.
             if encoded_len as u64 > self.max_payload_len() as u64 {
                 return Err(frame_too_large(
                     "CreditGrant",
@@ -534,20 +548,19 @@ pub trait EndpointWriterExt: EndpointWriter {
                 ));
             }
 
-            // 3. Point of no return. `assign_sequence` merges the broken-check and the
-            //    increment; `None` is a LEGAL rejection (nothing assigned yet).
-            let session = Arc::clone(self.session());
-            let guard = session.assign_sequence().ok_or_else(broken_error)?;
-            payload.session_sequence = guard.sequence();                
-
-            // 4. Encoding is infallible after validate().
+            // 3. Encoding is infallible after validate().
             let frame = Frame::new(FrameType::CreditGrant as u8, payload.encode_validated());
 
-            // 5. Transmit. Any failure past this point is fatal: the guard is dropped
-            //    without commit, which latches the session as broken.
-            self.sender().send_frame(frame).await?;
+            // 4. Transmit. Any failure past this point is fatal: partial frame on wire.
+            let session = Arc::clone(self.session());
+            let guard = WriteGuard::new(&session);
+            self.sender()
+                .send_frame(frame)
+                .await
+                .map_err(|e| latch_broken(&session, e))?;
+            guard.commit();
 
-            Ok(guard.commit())
+            Ok(())
         }
     }
 			 
@@ -700,9 +713,8 @@ pub trait EndpointWriterExt: EndpointWriter {
             let frame = Frame::data(payload.encode_validated());        
 
             // 7. Reserve the retransmission slot. A rejection here means an internal
-            //    invariant is violated (e.g. ring-index collision with a CreditGrant
-            //    sequence). It MUST be reported as fatal, never as retryable
-            //    backpressure: the number is already burned.
+            //    invariant is violated. It MUST be reported as fatal, never as
+            //    retryable backpressure: the number is already burned.
             if let Err(e) = self.unacked_buffer().push(seq, frame.clone()) {
                 self.outgoing_credit_pool().replenish(); // resource hygiene only
                 debug_assert!(
@@ -739,9 +751,8 @@ pub trait EndpointWriterExt: EndpointWriter {
     ///
     /// # Restrictions
     ///
-    /// Sequence-consuming frames (`Data`, `CreditGrant`) are rejected: they must
-    /// go through [`send_data`](Self::send_data) /
-    /// [`send_credit_grant`](Self::send_credit_grant), which own the counter.
+    /// Sequence-consuming frames (`Data`) are rejected: they must
+    /// go through [`send_data`](Self::send_data), which owns the counter.
     ///
     /// The caller remains responsible for credit accounting and for storing the
     /// frame in `UnackedBuffer` if retransmission is required.
@@ -756,7 +767,7 @@ pub trait EndpointWriterExt: EndpointWriter {
             if consumes_sequence(frame.frame_type) {
                 return Err(TransportError::Session(format!(
                     "send_raw_frame must not carry sequence-consuming frame 0x{:02x}; \
-                    use send_data/send_credit_grant",
+                    use send_data",
                     frame.frame_type
                 )));
             }
@@ -932,7 +943,7 @@ where
 /// `IPCEndpoint` is the **primary handle during the handshake phase**:
 ///
 /// 1. Complete the authentication handshake (Hello ↔ Welcome ↔ Auth ↔ AuthResult).
-/// 2. Perform the initial bidirectional `CreditGrant` exchange.
+/// 2. Perform the initial bidirectional `CreditGrant` exchange (idempotent snapshots).
 /// 3. Split into independent [`IPCEndpointReader`] / [`IPCEndpointWriter`] halves.
 ///
 /// After [`split`](Self::split) the `IPCEndpoint` is **consumed**.
@@ -949,8 +960,7 @@ where
 /// IPCEndpoint::from_authenticated_transport(transport, ctx)
 ///        │  • Derives payload ceiling from limits, aligns both codec halves
 ///        │  • Binds session state (Arc cloning)
-///        │  • Performs CreditGrant ↔ CreditGrant exchange
-///        │  • Updates ctx with peer-granted credits
+///        │  • Performs CreditGrant ↔ CreditGrant snapshot exchange
 ///        ▼
 /// endpoint.split()
 ///        │
@@ -1015,9 +1025,16 @@ where
     ///    `max_frame_size` and aligns both codec halves with it, so that the
     ///    sender-side gate and the codec can never disagree (§13.3).
     /// 2. **Bind state** — clones `Arc` handles from the [`SessionContext`].
-    /// 3. **Credit exchange** — sends our `CreditGrant` and waits for the peer's,
+    /// 3. **Credit exchange** — sends our initial `CreditGrant` snapshot
+    ///    (`total_returned = 0`) and waits for the peer's snapshot,
     ///    answering any `Ping` that arrives in the interim.
-    /// 4. **Update context** — stores the peer-granted credit amount.
+    ///
+    /// # Sender's Window (L2 §8.1.1, §8.4.3)
+    ///
+    /// The sender's window is determined by `hot_credit − UnackedBuffer.len()`
+    /// from the moment `Welcome` is received. The `CreditGrant` exchange is an
+    /// idempotent snapshot for reconciliation, **not** a gating condition for
+    /// sending Data frames.
     ///
     /// # Arguments
     ///
@@ -1061,47 +1078,49 @@ where
             outgoing_credit_pool: Arc::clone(session_ctx.outgoing_credit_pool()),
         };
 
-        // 3. Perform the symmetric exchange (using the limit from the context).
-        let peer_credits = endpoint
-            .complete_credit_exchange(session_ctx.limits().hot_credit)
-            .await?;
-
-        // 4. Update the context: the peer granted us these credits.
-        session_ctx.grant_outgoing_credits(peer_credits);
+        // 3. Perform the symmetric CreditGrant snapshot exchange.
+        //    Per L2 §9.1, this is an idempotent snapshot (total_returned = 0),
+        //    NOT a gating condition for sending Data.
+        endpoint.complete_credit_exchange().await?;
 
         Ok(endpoint)
     }
 
     /// Completes the initial credit exchange after successful authentication.
     ///
-    /// 1. Sends our `CreditGrant` to the peer (consumes our first sequence number).
-    /// 2. Waits for the peer's `CreditGrant`, replying to any `Ping` that arrives.
+    /// Sends our `CreditGrant` snapshot (`total_returned = 0`) to the peer and
+    /// waits for the peer's snapshot, replying to any `Ping` that arrives.
     ///
-    /// # Protocol Order
+    /// # Protocol Order (L2 §9.1)
     ///
-    /// Both sides send their `CreditGrant` immediately after `AuthResult`, then
-    /// wait for the peer's. The order of receipt is not guaranteed by the
-    /// transport, so both orderings are handled.
+    /// Both sides send their `CreditGrant` immediately after `AuthResult`.
+    /// The initial grant is a snapshot with `total_returned = 0`. This is **NOT**
+    /// a gating condition for sending Data — the sender's window is determined
+    /// by `hot_credit − UnackedBuffer.len()` from the moment `Welcome` is received.
+    ///
+    /// CreditGrant does NOT consume `session_sequence` (L2 §13.1).
     ///
     /// # Errors
     ///
     /// * `TransportError::Protocol(UnexpectedFrame)` — a frame other than
     ///   `CreditGrant` or `Ping` arrived.
     /// * `TransportError::Io` — connection closed before the peer's grant arrived.
-    async fn complete_credit_exchange(&mut self, hot_credit: u32) -> Result<u32, TransportError> {
-        // 1. Send our CreditGrant.
+    async fn complete_credit_exchange(&mut self) -> Result<(), TransportError> {
+        // 1. Send our initial CreditGrant snapshot (total_returned = 0).
+        let watermark = self.session.peek_next_sequence();
         self.send_credit_grant(
-            Bytes::new(), // Global credits
             CreditGrantPayload::CREDIT_TYPE_HOT,
-            hot_credit,
+            0, // total_returned
+            watermark,
+            Bytes::new(), // Global/session-level credits
         ).await?;
 
         tracing::debug!(
             ptr = %format_args!("{:p}", self),
-            credit_amount = hot_credit,
-            "Sent initial CreditGrant to peer"
+            "Sent initial CreditGrant snapshot to peer"
         );
 
+        // 2. Wait for peer's CreditGrant snapshot, replying to Pings.
         loop {
             let frame = self.recv().await?.ok_or_else(|| {
                 TransportError::Io(io::Error::new(
@@ -1115,17 +1134,31 @@ where
                 let peer_cg = CreditGrantPayload::decode(&mut payload_buf)
                     .map_err(|e| TransportError::Protocol(e.into()))?;
                 
-                // According to L2 §13.1, CreditGrant consumes a session_sequence on the sender side.
-                // We must track it in the incoming watermark to ensure adjacency checks (§13.4) 
-                // work correctly during the data phase.
-                let is_new = self.session.update_last_received(peer_cg.session_sequence);
-                if !is_new {
-                    tracing::warn!(seq = peer_cg.session_sequence, "Duplicate initial CreditGrant, ignoring");
-                    continue; // Wait next frame
-                }
+                // CreditGrant does NOT consume session_sequence per L2 §13.1.
+                // It is an idempotent snapshot, not part of the sequence space.
+                // Do NOT call update_last_received here.
+                tracing::debug!(
+                    credit_type = peer_cg.credit_type,
+                    total_returned = peer_cg.total_returned,
+                    reference_sequence = peer_cg.reference_sequence,
+                    "Received initial CreditGrant snapshot from peer"
+                );
+                return Ok(());
+            }
 
-                tracing::debug!(peer_credit_amount = peer_cg.credit_amount, "Received initial CreditGrant from peer");
-                return Ok(peer_cg.credit_amount);
+            if frame.frame_type == FrameType::Ping as u8 {
+                // Reply to Ping during credit exchange
+                let response_timestamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                
+                if let Some(echo) = PongEcho::from_ping_payload(&frame.payload, response_timestamp) {
+                    let pong_frame = build_pong_frame(echo);
+                    let _ = self.send_raw_frame(pong_frame).await;
+                    tracing::debug!("Replied with Pong during credit exchange");
+                }
+                continue;
             }
 
             // Unexpected frame
@@ -1196,7 +1229,8 @@ mod tests {
 
     use super::*;
     use super::super::IPCConnector;
-											 
+
+    use crate::broker_core::l2::HotBuffer;                            				 
     use crate::broker_core::security::{ServerSessionContext, ClientSessionContext};
     use crate::protocol::test_utils::dummy_in_only_message;
     use crate::protocol::ServerLimits;
@@ -1218,12 +1252,16 @@ mod tests {
 
         let server_limits = limits.clone();
         let server = tokio::spawn(async move {
+            let (hot_sender, _hot_receiver) = HotBuffer::new(server_limits.hot_credit as usize);
+            let hot_sender = Arc::new(hot_sender);
+
             let ctx = Arc::new(ServerSessionContext::new(
                 1,
                 [0xAA; 32],
                 server_limits,
                 Arc::new(SessionState::new(1)),
                 "".to_string(),
+                hot_sender,
             ));
             let ep = IPCEndpoint::from_authenticated_transport(IPCFramedStream::new(server_io), &ctx)
                 .await
@@ -1231,7 +1269,10 @@ mod tests {
             (ep, ctx)
         });
 
-        let client_ctx = Arc::new(ClientSessionContext::new(1, [0xBB; 32], limits));
+        let (hot_sender, _hot_receiver) = HotBuffer::new(limits.hot_credit as usize);
+        let hot_sender = Arc::new(hot_sender);
+
+        let client_ctx = Arc::new(ClientSessionContext::new(1, [0xBB; 32], limits, hot_sender));
         let client_ep =
             IPCEndpoint::from_authenticated_transport(IPCFramedStream::new(client_io), &client_ctx)
                 .await
@@ -1246,7 +1287,6 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let socket_path = temp_dir.path().join("test.endpoint.sock");
         let socket_path_clone = socket_path.clone();
-
 														
         let limits = ServerLimits {
             hot_credit: 10,
@@ -1261,6 +1301,9 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let transport = IPCFramedStream::new(stream);
 
+            let (hot_sender, _hot_receiver) = HotBuffer::new(limits.hot_credit as usize);
+            let hot_sender = Arc::new(hot_sender);
+
             // The server starts with 0 outgoing credits (the client has granted none yet).
             let session_ctx = Arc::new(ServerSessionContext::new(
                 1,
@@ -1268,16 +1311,15 @@ mod tests {
                 limits.clone(),
                 Arc::new(SessionState::new(1)),
                 "".to_string(),
+                hot_sender,
             ));
 
             let endpoint =
                 IPCEndpoint::from_authenticated_transport(transport, &session_ctx)
                     .await
                     .expect("Credit synchronization error");
-
 								 
             assert_eq!(endpoint.unacked_buffer().capacity(), limits.hot_credit as usize);
-			
 																						 
             assert!(Arc::ptr_eq(
                 endpoint.outgoing_credit_pool(),
@@ -1294,23 +1336,21 @@ mod tests {
         let connector = crate::broker_core::transport::UdsConnector::new(&socket_path);
         let stream = connector.connect().await.unwrap();
         let transport = IPCFramedStream::new(stream);
-
 																											  
-        let client_ctx = Arc::new(ClientSessionContext::new(1, [0xBB; 32], limits_clone.clone()));
-			  
-					   
-								 
-		   
+        let (hot_sender, _hot_receiver) = HotBuffer::new(limits_clone.hot_credit as usize);
+        let hot_sender = Arc::new(hot_sender);
+        
+        let client_ctx = Arc::new(ClientSessionContext::new(1, [0xBB; 32], limits_clone.clone(), hot_sender));
 
         let client_endpoint =
             IPCEndpoint::from_authenticated_transport(transport, &client_ctx)
                 .await
                 .expect("Credit synchronization error");
-
 							 
         assert_eq!(client_endpoint.unacked_buffer().capacity(), limits_clone.hot_credit as usize);
+        // Per L2 §8.1.1: window = hot_credit - UnackedBuffer.len()
+        // The CreditPool is initialized with hot_credit from ServerLimits.
         assert_eq!(client_ctx.outgoing_credit_pool().available(), limits_clone.hot_credit);
-
 																					 
         assert!(Arc::ptr_eq(
             client_endpoint.outgoing_credit_pool(),
@@ -1358,6 +1398,7 @@ mod tests {
     }
 
     /// Same guarantee for CreditGrant (address longer than 1024 bytes).
+    /// Per L2 §13.1, CreditGrant does NOT consume session_sequence.
     #[tokio::test]
     async fn oversized_credit_grant_is_rejected_before_sequence() {
         let (mut ep, ctx, _peer, _peer_ctx) =
@@ -1366,8 +1407,15 @@ mod tests {
         let before = ctx.l2_state().current_send_sequence();
         let long_address = Bytes::from(vec![b'a'; 2048]); // > MAX_CREDIT_GRANT_ADDRESS_LEN
 
+        // CreditGrant does NOT consume session_sequence, so the counter
+        // must remain unchanged regardless of success or failure.
         let err = ep
-            .send_credit_grant(long_address, CreditGrantPayload::CREDIT_TYPE_HOT, 1)
+            .send_credit_grant(
+                CreditGrantPayload::CREDIT_TYPE_HOT,
+                1,
+                1,
+                long_address,
+            )
             .await
             .unwrap_err();
 
@@ -1410,6 +1458,7 @@ mod tests {
     }
 
     /// `send_raw_frame` must never carry a sequence-consuming frame.
+    /// Per L2, only Data consumes sequence — CreditGrant does not.
     #[tokio::test]
     async fn raw_frame_rejects_sequenced_types_without_consuming() {
         let (mut ep, ctx, _peer, _peer_ctx) =
@@ -1417,13 +1466,11 @@ mod tests {
 
         let before = ctx.l2_state().current_send_sequence();
 
-        for frame in [
-            Frame::data(Bytes::from("x")),
-            Frame::new(FrameType::CreditGrant as u8, Bytes::from("x")),
-        ] {
-            let err = ep.send_raw_frame(frame).await.unwrap_err();
-            assert!(matches!(err, TransportError::Session(_)), "got {err:?}");
-        }
+        // Only Data should be rejected; CreditGrant is non-sequenced per v3.
+        let frame = Frame::data(Bytes::from("x"));
+
+        let err = ep.send_raw_frame(frame).await.unwrap_err();
+        assert!(matches!(err, TransportError::Session(_)), "got {err:?}");
 
         assert_eq!(ctx.l2_state().current_send_sequence(), before);
         assert!(!ctx.l2_state().is_broken());

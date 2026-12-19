@@ -26,8 +26,8 @@ use std::time::Instant;
 
 use crate::broker_core::l2::{
     CreditManager, 
-    CreditPool, 
-    HotBuffer,
+    CreditPool,
+    HotBufferSender,
     SessionState, 
     UnackedBuffer, 
 };
@@ -73,8 +73,9 @@ pub struct SessionContextInner {
     /// When the peer sends a CreditGrant, this pool is replenished.
     pub outgoing_credit_pool: Arc<CreditPool>,
 
-    /// Buffer for incoming frames currently being processed (hot path).
-    incoming_hot_buffer: Arc<HotBuffer>, 
+    /// Hot buffer sender - owned by Frame reader task.
+    /// Wrapped in Arc for shared access, but the sender itself is not Clone.
+    incoming_hot_buffer_sender: Arc<HotBufferSender>, 
 
     /// Credit manager for incoming frames (shadow counter).
     /// Used to detect protocol violations by the peer.
@@ -101,6 +102,7 @@ impl SessionContextInner {
         limits: ServerLimits,
         l2_state: Arc<SessionState>,
         outgoing_credits: u32,
+        hot_buffer_sender: Arc<HotBufferSender>,
     ) -> Self {
         let hot_credit = limits.hot_credit as usize;
 
@@ -111,16 +113,15 @@ impl SessionContextInner {
             l2_state,
             outgoing_unacked_buffer: Arc::new(UnackedBuffer::new(hot_credit)),
             outgoing_credit_pool: Arc::new(CreditPool::new(outgoing_credits)),
-            incoming_hot_buffer: Arc::new(HotBuffer::new(limits.hot_credit as usize)),
+            incoming_hot_buffer_sender: hot_buffer_sender,
             incoming_credit_manager: CreditManager::new(&limits),
             last_activity_ms: AtomicU64::new(Self::now_ms()),
         }
     }
 
-    /// Hot buffer for incoming frames.
     #[inline]
-    pub fn incoming_hot_buffer(&self) -> &Arc<HotBuffer> {
-        &self.incoming_hot_buffer
+    pub fn incoming_hot_buffer_sender(&self) -> &Arc<HotBufferSender> {
+        &self.incoming_hot_buffer_sender
     }    
 
     /// Updates the last activity time.
@@ -175,17 +176,14 @@ pub trait SessionContext {
     /// L2 session state (sequence counters).
     fn l2_state(&self) -> &Arc<SessionState>;
 
-    /// Grants additional outgoing credits to this session.
-    fn grant_outgoing_credits(&self, amount: u32);
-
     /// Buffer of unsent outgoing frames.
     fn outgoing_unacked_buffer(&self) -> &Arc<UnackedBuffer>;
 
     /// Credit pool for outgoing frames (granted by the peer).
     fn outgoing_credit_pool(&self) -> &Arc<CreditPool>;
-
-    /// Hot buffer for incoming frames.
-    fn incoming_hot_buffer(&self) -> &Arc<HotBuffer>;
+    
+    /// Returns the HotBuffer sender for Frame reader task.
+    fn incoming_hot_buffer_sender(&self) -> &Arc<HotBufferSender>;
 
     /// Credit manager for incoming frames.
     fn incoming_credit_manager(&self) -> &CreditManager;

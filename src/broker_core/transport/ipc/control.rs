@@ -71,9 +71,9 @@
 //!
 //! # What does NOT belong here
 //!
-//! `CreditGrant` consumes a `session_sequence` and must be coalesced and
-//! assigned inside the writer's serialization point (L2 spec 13.2, 13.5.2).
-//! It is intentionally not a `ControlCommand`.
+//! `CreditGrant` is an idempotent cumulative snapshot published by the writer
+//! from the authoritative `total_returned` counter, coalesced as a publication
+//! signal only (§8.5). It is intentionally not a `ControlCommand`.
 //!
 //! # Cancellation
 //!

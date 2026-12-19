@@ -404,19 +404,24 @@ mod tests {
         const HOT_CREDIT: u32 = 100;
         const COLD_CREDIT: u32 = 20;
         const CELL_TTL_MS: u32 = 100;
-        const POOL_SIZE: u32 = 20;
         const SESSION_TTL_MS: u32 = 7_200_000;      // 2 hour
 
-        // Setting custom limits (as if they came from the broker's config)
+        // Setting custom limits (as if they came from the broker's config).
+        // Every field asserted below MUST be set here: building this from
+        // `default()` made the test vacuous — it compared the defaults against
+        // themselves and then against unrelated constants.
+        // The v3-only fields (ack_timeout_ms, drop_cooldown_ms,
+        // credit_refresh_interval_ms) keep their defaults; they are covered by
+        // the whole-struct equality check.
         let custom_limits = ServerLimits {
-            max_frame_size: MAX_FRAME_SIZE,  // 8 MB
+            max_frame_size: MAX_FRAME_SIZE,
             max_sessions_per_client: MAX_SESSIONS_PER_CLIENT,
             max_addresses_per_session: MAX_ADDRESSES_PER_SESSION,
-            hot_credit: HOT_CREDIT,                   // Increased hot credit
-            cold_credit: COLD_CREDIT,                   // Increased cold credit
+            hot_credit: HOT_CREDIT,
+            cold_credit: COLD_CREDIT,
             cell_ttl_ms: CELL_TTL_MS,
-            buffer_pool_size: POOL_SIZE,
             session_ttl_ms: SESSION_TTL_MS,
+            ..ServerLimits::default()
         };
 
         let handler = HandshakeHandler::with_limits(custom_limits.clone());
@@ -426,9 +431,12 @@ mod tests {
 
         // Checking that the client received exactly the custom limits
         assert_eq!(welcome.limits, custom_limits);
+        assert_eq!(welcome.limits.max_frame_size, MAX_FRAME_SIZE);
+        assert_eq!(welcome.limits.max_sessions_per_client, MAX_SESSIONS_PER_CLIENT);
+        assert_eq!(welcome.limits.max_addresses_per_session, MAX_ADDRESSES_PER_SESSION);
         assert_eq!(welcome.limits.hot_credit, HOT_CREDIT);
         assert_eq!(welcome.limits.cold_credit, COLD_CREDIT);
-        assert_eq!(welcome.limits.max_frame_size, MAX_FRAME_SIZE);
+        assert_eq!(welcome.limits.cell_ttl_ms, CELL_TTL_MS);
         assert_eq!(welcome.limits.session_ttl_ms, SESSION_TTL_MS);
     }
 

@@ -97,4 +97,5 @@ pub use ipc::{
     IPCEndpointWriter,
     IPCFramedStream,
     UdsConnector,
+    build_pong_frame,
 };

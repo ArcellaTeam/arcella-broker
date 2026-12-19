@@ -18,18 +18,14 @@ use std::collections::HashMap;
 use std::sync::{
     Arc, 
     atomic::Ordering,
-    OnceLock,
     RwLock,
 };
-use std::time::Instant;
 use tokio::time::{interval, Duration};
 
-use crate::broker_core::l2::SessionState;
+use crate::broker_core::l2::{HotBufferSender, SessionState};
 use crate::protocol::ServerLimits;
 
 use super::{SessionContextInner, ServerSessionContext};
-
-static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 
 /// Server-side active session manager.
 ///
@@ -83,6 +79,7 @@ impl SessionManager {
         limits: ServerLimits,
         l2_state: Arc<SessionState>,
         source_prefix: String,
+        hot_buffer_sender: Arc<HotBufferSender>,
     ) -> Arc<ServerSessionContext> {
         let mut sessions = self.sessions.write().expect("SessionManager RwLock write poisoned");
         sessions.entry(session_id).or_insert_with(|| {
@@ -92,6 +89,7 @@ impl SessionManager {
                 limits, 
                 l2_state,
                 source_prefix,
+                hot_buffer_sender,
             ))
         }).clone()
     }
@@ -241,6 +239,7 @@ impl SessionManager {
 mod tests {
     use super::*;
     use super::super::SessionContext;
+    use crate::broker_core::l2::HotBuffer;
 
     fn make_test_l2_state() -> Arc<SessionState> {
         Arc::new(SessionState::new(1))
@@ -250,8 +249,17 @@ mod tests {
     async fn test_register_and_get() {
         let mgr = SessionManager::new();
         let l2 = make_test_l2_state();
+        let limits = ServerLimits::default();
+        let (hot_tx, _hot_rx) = HotBuffer::new(limits.hot_credit as usize);
         
-        let ctx = mgr.register_session(1, [0xAA; 32], ServerLimits::default(), l2, "".to_string());
+        let ctx = mgr.register_session(
+            1,
+            [0xAA; 32],
+            limits,
+            l2,
+            "".to_string(),
+            Arc::new(hot_tx),
+        );
         assert_eq!(ctx.session_id(), 1);
         
         let retrieved = mgr.get_session(1).unwrap();

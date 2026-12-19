@@ -38,6 +38,7 @@ pub use endpoint::{
     IPCEndpointReader,
     IPCEndpointWriter,
     FrameSender,
+    build_pong_frame,
 };
 pub use transport::IPCFramedStream;
 pub use uds::UdsConnector;
