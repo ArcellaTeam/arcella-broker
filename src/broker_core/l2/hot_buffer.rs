@@ -20,6 +20,7 @@
 //! 3. SPSC ownership: Sender stays with Reader; Receiver is moved to Dispatcher.
 
 use bytes::Bytes;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 /// Failure of a non-blocking staging insertion (L2 §8.6.1).
@@ -52,6 +53,9 @@ pub struct BufferedFrame {
 #[derive(Debug)]
 pub struct HotBufferSender {
     tx: mpsc::Sender<BufferedFrame>,
+    /// Insertions rejected by overflow (§15.3 `hot_buffer_overflow_events`).
+    /// Consumer closure is a normal teardown and is NOT counted (§8.6.1).
+    overflow_events: AtomicU64,
 }
 
 impl HotBufferSender {
@@ -60,15 +64,32 @@ impl HotBufferSender {
     /// # Returns
     /// - `Ok(())`: frame staged successfully.
     /// - `Err(TryPushError::Full)`: capacity equals the credit window, so this
-    ///   is a protocol violation on a legitimate stream (L2 §8.6.1).
+    ///   is a protocol violation on a legitimate stream (L2 §8.6.1). Counted
+    ///   in `overflow_events`.
     /// - `Err(TryPushError::Closed)`: dispatcher terminated — normal teardown.
     #[inline]
     pub fn try_push(&self, frame: BufferedFrame) -> Result<(), TryPushError> {
         // try_send is non-blocking and perfect for the reader task.
         self.tx.try_send(frame).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => TryPushError::Full,
+            mpsc::error::TrySendError::Full(_) => {
+                // Fatal, rare path: the counter and the event cost nothing
+                // on the normal hot path.
+                let total = self.overflow_events.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::error!(
+                    overflow_events = total,
+                    "Hot Buffer overflow: credit window violated (§8.6.1)"
+                );
+                TryPushError::Full
+            }
             mpsc::error::TrySendError::Closed(_) => TryPushError::Closed,
         })
+    }
+
+    /// Number of insertions rejected by overflow
+    /// (§15.3 `hot_buffer_overflow_events`). Expected to stay 0.
+    #[inline]
+    pub fn overflow_events(&self) -> u64 {
+        self.overflow_events.load(Ordering::Relaxed)
     }
 } 
 
@@ -110,14 +131,17 @@ impl HotBuffer {
         
         let (tx, rx) = mpsc::channel(capacity);
         (
-            HotBufferSender { tx },
+            HotBufferSender {
+                tx,
+                overflow_events: AtomicU64::new(0),
+            },
             HotBufferReceiver { rx, capacity },
         )
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod     tests {
     use super::*;
 
     #[tokio::test]
@@ -161,5 +185,30 @@ mod tests {
             }),
             Err(TryPushError::Closed)
         );        
+    }
+
+    fn frame(seq: u64) -> BufferedFrame {
+        BufferedFrame {
+            session_sequence: seq,
+            address: Bytes::from("test"),
+            messages_raw: Bytes::from("msg"),
+        }
+    }
+
+    /// §15.3: overflow is counted; consumer closure (teardown) is not.
+    #[tokio::test]
+    async fn overflow_is_counted_closed_is_not() {
+        let (sender, mut receiver) = HotBuffer::new(1);
+        assert_eq!(sender.overflow_events(), 0);
+
+        sender.try_push(frame(1)).unwrap();
+        assert_eq!(sender.try_push(frame(2)), Err(TryPushError::Full));
+        assert_eq!(sender.overflow_events(), 1);
+
+        let _ = receiver.pop().await;
+        drop(receiver);
+
+        assert_eq!(sender.try_push(frame(3)), Err(TryPushError::Closed));
+        assert_eq!(sender.overflow_events(), 1);
     }
 }

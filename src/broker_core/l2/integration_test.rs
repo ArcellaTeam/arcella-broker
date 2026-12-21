@@ -42,12 +42,13 @@ mod integration_tests {
         let total_frames = 1000;
 
         for i in 0..total_frames {
+            let address_byte = Bytes::from(address);
             let seq = session.assign_sequence().unwrap().commit();            
             let payload_str = format!("payload_{}", i);
             let payload_bytes = Bytes::from(payload_str);
-            let frame = create_data_frame(seq, Bytes::from(address), payload_bytes);
+            let frame = create_data_frame(seq, address_byte.clone(), payload_bytes);
             
-            unacked_buffer.push(seq, frame).unwrap();
+            unacked_buffer.push(seq, frame, address_byte).unwrap();
         }
 
         assert_eq!(unacked_buffer.len(), total_frames);

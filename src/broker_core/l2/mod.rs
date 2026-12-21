@@ -9,6 +9,8 @@
 
 mod credit_manager;
 mod credit_pool;
+mod delivery_failure;
+mod drop_cooldown;
 mod ingress_dispatcher;
 mod hot_buffer;
 mod outcome_journal;
@@ -17,6 +19,8 @@ mod unacked_buffer;
 
 pub use credit_manager::CreditManager;
 pub use credit_pool::CreditPool;
+pub use delivery_failure::{DeliveryFailure, DeliveryFailureSink, DropReason};
+pub use drop_cooldown::DropCooldownTracker;
 pub use hot_buffer::{HotBuffer, HotBufferSender, HotBufferReceiver, BufferedFrame, TryPushError};
 pub use ingress_dispatcher::IngressDispatcher;
 pub use outcome_journal::{

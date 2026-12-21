@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::broker_core::{IngressBridge, IngressResult};
 use crate::broker_core::l2::{
     BufferedFrame,
+    DropReason,
     FrameOutcome,
     HotBuffer,
     HotBufferReceiver,
@@ -442,6 +443,8 @@ where
     let writer_ctx = Arc::clone(&session_ctx);
     let writer_token = connection_token.clone();
     let writer_coalescer = Arc::clone(&coalescer);
+    let max_retransmit = 5u32;
+
     let writer_handle = tokio::spawn(async move {
         writer_actor(
             writer, 
@@ -451,6 +454,7 @@ where
             writer_ctx, 
             writer_token,
             writer_coalescer,
+            max_retransmit,
         ).await
     });
 
@@ -582,11 +586,32 @@ async fn writer_actor<S>(
     session_ctx: Arc<ServerSessionContext>,
     connection_token: CancellationToken,
     coalescer: Arc<CreditCoalescer>,
+    max_retransmit_attempts: u32,
 ) -> Result<(), TransportError>
 where
     S: AsyncWrite + Unpin + Send + 'static,
 {
     let session_id = session_ctx.session_id();
+
+    // === Periodic timers (§8.5 refresh, §13.6 retransmission) ===
+    let ack_timeout = std::time::Duration::from_millis(
+        session_ctx.limits().ack_timeout_ms as u64,
+    );
+    let refresh_period = std::time::Duration::from_millis(
+        session_ctx.limits().credit_refresh_interval_ms as u64,
+    );
+    // Check retransmissions 4 times per timeout window for responsiveness.
+    let retransmit_check_period = ack_timeout / 4;
+
+    let mut refresh_interval = tokio::time::interval(refresh_period);
+    refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mut retransmit_interval = tokio::time::interval(retransmit_check_period);
+    retransmit_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Consume the first immediate tick from both intervals.
+    refresh_interval.tick().await;
+    retransmit_interval.tick().await;
 
     // Last published CreditGrant totals. Snapshots are idempotent (§7.3), so
     // re-publishing an unchanged value is legal — we only avoid pure noise.
@@ -712,6 +737,80 @@ where
                             return Err(e);
                         }
                     }
+                }
+            }
+
+            // === §8.5: Periodic CreditGrant refresh ===
+            _ = refresh_interval.tick() => {
+                let credit_manager = session_ctx.incoming_credit_manager();
+                let watermark = session_ctx.l2_state().current_send_sequence();
+
+                let hot_total = credit_manager.total_returned_hot();
+                if hot_total != last_published_hot {
+                    last_published_hot = hot_total;
+                    tracing::debug!(
+                        session_id, total_returned = hot_total,
+                        "Periodic hot CreditGrant refresh"
+                    );
+                    if let Err(e) = writer.send_credit_grant(
+                        CreditGrantPayload::CREDIT_TYPE_HOT,
+                        hot_total, watermark, Bytes::new(),
+                    ).await {
+                        connection_token.cancel();
+                        return Err(e);
+                    }
+                }
+
+                let cold_total = credit_manager.total_returned_cold();
+                if cold_total != last_published_cold {
+                    last_published_cold = cold_total;
+                    tracing::debug!(
+                        session_id, total_returned = cold_total,
+                        "Periodic cold CreditGrant refresh"
+                    );
+                    if let Err(e) = writer.send_credit_grant(
+                        CreditGrantPayload::CREDIT_TYPE_COLD,
+                        cold_total, watermark, Bytes::new(),
+                    ).await {
+                        connection_token.cancel();
+                        return Err(e);
+                    }
+                }
+            }
+
+            // === §13.6: Retransmission of timed-out frames ===
+            _ = retransmit_interval.tick() => {
+                let timed_out = session_ctx
+                    .outgoing_unacked_buffer()
+                    .get_timed_out_frames(ack_timeout);
+
+                for (seq, frame, _address, retransmit_count) in timed_out {
+                    if retransmit_count >= max_retransmit_attempts {
+                        tracing::error!(
+                            session_id = session_ctx.session_id(),
+                            seq, retransmit_count,
+                            "Max retransmit attempts exhausted — tearing down"
+                        );
+                        connection_token.cancel();
+                        return Err(TransportError::Session(
+                            format!("max retransmit attempts ({}) for seq {}", 
+                                max_retransmit_attempts, seq),
+                        ));
+                    }
+
+                    tracing::warn!(
+                        session_id = session_ctx.session_id(),
+                        seq, retransmit_count,
+                        next_attempt = retransmit_count + 1,
+                        "Retransmitting timed-out Data frame"
+                    );
+
+                    // Retransmit with original seq — no new sequence, no new credit.
+                    if let Err(e) = writer.retransmit_data(frame).await {
+                        connection_token.cancel();
+                        return Err(e);
+                    }
+                    session_ctx.outgoing_unacked_buffer().mark_retransmitted(seq);
                 }
             }
 
@@ -1264,24 +1363,44 @@ fn handle_drop_frame(
 
     let mut payload = frame.payload.clone();
     let drop_seq = payload.get_u64_le();
-    let reason = payload.get_u8();
+    let reason_code = payload.get_u8();
 
-    // `remove` frees the slot; credit replenishment is done here for
-    // consistency with Ack handling.
-    if session_ctx.outgoing_unacked_buffer().remove(drop_seq) {
-        session_ctx.outgoing_credit_pool().replenish();
+    // Map wire code to DropReason (per §7.5). Unknown codes are a protocol violation.
+    let reason = match DropReason::from_u8(reason_code) {
+        Some(r) => r,
+        None => {
+            tracing::error!(
+                session_id = session_ctx.session_id(),
+                drop_seq, reason_code,
+                "Received Drop with unknown reason code (§7.5)"
+            );
+            return Err(TransportError::Protocol(
+                ProtocolError::UnexpectedFrame(format!("unknown Drop reason: {}", reason_code)),
+            ));
+        }
+    };
+
+    let sink = session_ctx.outgoing_delivery_failure_sink();
+    let unacked = session_ctx.outgoing_unacked_buffer();
+    let credits = session_ctx.outgoing_credit_pool();
+    let cooldown = session_ctx.outgoing_drop_cooldown();    
+
+    // resolve_drop performs the strict §9.6.2 sequence atomically from the 
+    // perspective of the reader task.
+    let was_primary = sink.resolve_drop(drop_seq, reason, unacked, credits, cooldown);
+
+    if was_primary {
         tracing::debug!(
             session_id = session_ctx.session_id(),
             drop_seq,
-            reason,
-            "Peer dropped our frame"
+            ?reason,
+            "Peer dropped our frame; L3 notified and cooldown started"
         );
-        // TODO: start drop_cooldown_ms for the affected address (L2 §8.4)
     } else {
         tracing::warn!(
             session_id = session_ctx.session_id(),
             drop_seq,
-            "Received Drop for unknown or already removed sequence"
+            "Received Drop for unknown or already removed sequence (idempotent no-op)"
         );
     }
 

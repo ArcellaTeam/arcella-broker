@@ -815,13 +815,18 @@ mod tests {
     async fn test_backpressure_stress_and_recovery() {
         init_tracing("info");
 
+        // Phase 0: Setup
+        let phase_start = Instant::now();
+        let total_messages: u64 = 10_000;
+        let hot_credit = 100;
+
         let temp_dir = tempdir().unwrap();
         let socket_path = temp_dir.path().join("test.sock.8");
         
         let config = ServerConfig {
             socket_path: socket_path.clone(),
             limits: ServerLimits {
-                hot_credit: 5,
+                hot_credit: hot_credit,
                 cold_credit: 2,
                 session_ttl_ms: 60_000,
                 ..ServerLimits::default()
@@ -837,12 +842,15 @@ mod tests {
         
         let (server, server_handle) = spawn_test_server_with_bridge(Arc::new(config), ingress_bridge).await;
         let (endpoint, welcome, _hot_rx) = client_handshake(&socket_path).await.unwrap();
+
+        let unacked = Arc::clone(endpoint.unacked_buffer());
+        let (mut reader, mut writer) = endpoint.split();
         
-        assert_eq!(welcome.limits.hot_credit, 5);
-        assert_eq!(endpoint.unacked_buffer().capacity(), 5);
+        assert_eq!(welcome.limits.hot_credit, hot_credit);
+        assert_eq!(unacked.capacity(), hot_credit as usize);
 
         // Wrap endpoint in Arc<Mutex> to share between sender and receiver tasks
-        let endpoint = Arc::new(Mutex::new(endpoint));
+        //let endpoint = Arc::new(Mutex::new(endpoint));
         let address = Bytes::from("test:stress");
         let msg = dummy_in_only_message(
             Bytes::from("test.type"),
@@ -850,100 +858,125 @@ mod tests {
             Bytes::from("payload"),
         );
 
-        let total_messages: u64 = 10_000;
         let sent_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let ack_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         
         let sent_count_clone = Arc::clone(&sent_count);
         let ack_count_clone = Arc::clone(&ack_count);
-        let endpoint_sender = Arc::clone(&endpoint);
-        let msg_clone = msg.clone();
-        let address_clone = address.clone();
+
+        tracing::info!(
+            phase = "setup",
+            elapsed_ms = phase_start.elapsed().as_millis(),
+            "Phase 0 completed: server and client ready"
+        );
+
+        // Phase 1: Backpressure
+        let phase_start = Instant::now();
 
         // Sender task: aggressively tries to send 10,000 frames
         let sender_task = tokio::spawn(async move {
             let mut current_seq = 0;
             while current_seq < total_messages {
-                let mut ep = endpoint_sender.lock().await;
-                match ep.send_data(address_clone.clone(), &[msg_clone.clone()]).await {
-                    Ok(_seq) => {
-                        current_seq += 1;
+                match writer.send_data(address.clone(), &[msg.clone()]).await {
+                    Ok(_) => { 
+                        current_seq += 1; 
                         sent_count_clone.store(current_seq, std::sync::atomic::Ordering::SeqCst);
                     }
-                    Err(TransportError::UnackedBuffer(_)) 
-                    | Err(TransportError::Protocol(_)) => {
-                        // Backpressure: buffer full or no credits. Release lock and wait.
-                        drop(ep);
+                    Err(TransportError::UnackedBuffer(_)) | Err(TransportError::Protocol(_)) => {
                         sleep(Duration::from_millis(1)).await;
                     }
-                    Err(e) => {
-                        panic!("Unexpected error during send: {:?}", e);
-                    }
+                    Err(e) => panic!("Unexpected error during send: {:?}", e),
                 }
             }
+            writer // вернуть для финальных проверок
         });
-
-        let endpoint_recv = Arc::clone(&endpoint);
         
         // Receiver task: reads Acks and frees slots in UnackedBuffer
         let receiver_task = tokio::spawn(async move {
+            let mut local_acks = 0;
             loop {
-                let mut ep = endpoint_recv.lock().await;
-                let recv_result = timeout(
-                    Duration::from_millis(100),
-                    ep.recv()
-                ).await;
-                
-                match recv_result {
-                    Ok(Ok(Some(frame))) => {
-                        if frame.frame_type == FrameType::Acknowledge as u8 {
-                            let mut payload = frame.payload.clone();
-                            let seq = payload.get_u64_le();
-                            ep.acknowledge(seq);
-                            let current_acks = ack_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                            if current_acks == total_messages {
-                                break;
-                            }
-                        } else if frame.frame_type == FrameType::Ping as u8 {
-                            // Handle server keep-alive
-                            let mut pong_payload = BytesMut::with_capacity(frame.payload.len());
-                            pong_payload.put_slice(&frame.payload);
-                            let pong_frame = Frame::new(FrameType::Pong as u8, pong_payload.freeze());
-                            let _ = ep.send_raw_frame(pong_frame).await;
+                match reader.recv().await {
+                    Ok(Some(frame)) if frame.frame_type == FrameType::Acknowledge as u8 => {
+                        let mut payload = frame.payload.clone();
+                        let seq = payload.get_u64_le();
+                        reader.acknowledge(seq);   // EndpointStateExt — доступен на reader
+                        local_acks += 1;
+                        ack_count_clone.store(local_acks, std::sync::atomic::Ordering::SeqCst);
+                        if local_acks == total_messages {
+                            break;
                         }
                     }
-                    Ok(Ok(None)) => break, // Connection closed
-                    Ok(Err(_)) => break,    // Transport error
-                    Err(_) => continue,     // Timeout
+                    Ok(None) | Err(_) => break,
+                    _ => {
+                        // Игнорируем CreditGrant и Ping. 
+                        // CreditGrant — это просто снапшот, окно отправителя восстанавливается через Ack.
+                        // Ping от сервера не придет, т.к. интервал 15с, а тест занимает ~1с.
+                    }
                 }
             }
-        });
+            reader // возвращаем reader из задачи
+        });        
 
         // Give client time to hit the backpressure limit
         sleep(Duration::from_millis(200)).await;
         
         let sent_so_far = sent_count.load(std::sync::atomic::Ordering::SeqCst);
         // Client should be blocked by hot_credit limit (5), server is too slow to send Acks
-        assert!(sent_so_far <= 5, "Client should be blocked by hot_credit limit (5), but sent {}", sent_so_far);
+        assert!(sent_so_far <= hot_credit as u64, "Client should be blocked by hot_credit limit (5), but sent {}", sent_so_far);
         
-        let in_flight = endpoint.lock().await.in_flight_count();
+        // Check in-flight accross saved Arc<UnackedBuffer>
+        let in_flight = unacked.len();
         assert_eq!(in_flight, sent_so_far as usize, "All sent frames should be in-flight");
 
+        tracing::info!(
+            phase = "backpressure",
+            elapsed_ms = phase_start.elapsed().as_millis(),
+            sent_so_far = sent_so_far,
+            "Phase 1 completed: client blocked by hot_credit limit"
+        );        
+
         // Phase 2: Recovery - server "unfreezes"
+        let phase_start = Instant::now();
         bridge_clone.switch_to_accept();
 
         // Phase 3: Wait for completion
-        let _ = tokio::join!(sender_task, receiver_task);
+        let (res_sender, res_receiver) = tokio::join!(sender_task, receiver_task);
+        let _writer = res_sender.expect("Sender task panicked");
+        let _reader = res_receiver.expect("Receiver task panicked");
 
+        tracing::info!(
+            phase = "recovery",
+            elapsed_ms = phase_start.elapsed().as_millis(),
+            "Phase 2 completed: all frames sent and acknowledged"
+        );        
+
+        // Phase 2: Final checks
+        let phase_start = Instant::now();
         let final_sent = sent_count.load(std::sync::atomic::Ordering::SeqCst);
         let final_acked = ack_count.load(std::sync::atomic::Ordering::SeqCst);
 
         assert_eq!(final_sent, total_messages, "All 10,000 frames must be sent");
         assert_eq!(final_acked, total_messages, "All 10,000 frames must be acknowledged");
-        assert_eq!(endpoint.lock().await.in_flight_count(), 0, "No frames should be left in-flight (O(1) guarantee)");
+        assert_eq!(unacked.len(), 0, "No frames should be left in-flight (O(1) guarantee)");
 
+        tracing::info!(
+            phase = "validation",
+            elapsed_ms = phase_start.elapsed().as_millis(),
+            final_sent = final_sent,
+            final_acked = final_acked,
+            "Phase 3 completed: all assertions passed"
+        );        
+
+        // Cleanup
+        let phase_start = Instant::now();
         server.shutdown();
         let _ = server_handle.await;
+    
+        tracing::info!(
+            phase = "cleanup",
+            elapsed_ms = phase_start.elapsed().as_millis(),
+            "Test completed successfully"
+        );
     }
 
     /// **Test 9:** Ping before Hello is answered with a spec-compliant Pong.

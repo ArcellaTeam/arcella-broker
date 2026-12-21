@@ -259,7 +259,15 @@ mod tests {
     use bytes::Bytes;
     use crate::broker_core::l2::hot_buffer::HotBuffer;
     use crate::broker_core::l2::outcome_journal::shared_outcome_journal;
-    use crate::broker_core::l2::{CreditManager, CreditPool, HotBufferSender, SessionState, UnackedBuffer};
+    use crate::broker_core::l2::{
+        CreditManager,
+        CreditPool,
+        DeliveryFailureSink,
+        DropCooldownTracker,
+        HotBufferSender,
+        SessionState,
+        UnackedBuffer,
+    };
     use crate::broker_core::transport::create_control_channel;
     use crate::protocol::ServerLimits;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -274,6 +282,8 @@ mod tests {
         hot_tx: Arc<HotBufferSender>,
         credits: CreditManager,
         limits: ServerLimits,
+        outgoing_delivery_failure_sink: Arc<DeliveryFailureSink>,
+        outgoing_drop_cooldown: DropCooldownTracker,
     }
 
     impl MockSessionContext {
@@ -282,13 +292,17 @@ mod tests {
             // The stub never stages: the receiver half is dropped on purpose,
             // tests drive their own HotBuffer.
             let (hot_tx, _hot_rx) = HotBuffer::new(1);
+            let hot_credit = limits.hot_credit as usize;
+            let drop_cooldown_ms = limits.drop_cooldown_ms;
             Self {
                 l2_state: Arc::new(SessionState::new(1)),
-                unacked: Arc::new(UnackedBuffer::new(limits.hot_credit as usize)),
+                unacked: Arc::new(UnackedBuffer::new(hot_credit)),
                 pool: Arc::new(CreditPool::new(limits.hot_credit)),
                 hot_tx: Arc::new(hot_tx),
                 credits: CreditManager::new(&limits),
                 limits,
+                outgoing_delivery_failure_sink: Arc::new(DeliveryFailureSink::new(hot_credit.max(1))),
+                outgoing_drop_cooldown: DropCooldownTracker::new(drop_cooldown_ms),
             }
         }
     }
@@ -298,6 +312,8 @@ mod tests {
         fn l2_state(&self) -> &Arc<SessionState> { &self.l2_state }
         fn outgoing_unacked_buffer(&self) -> &Arc<UnackedBuffer> { &self.unacked }
         fn outgoing_credit_pool(&self) -> &Arc<CreditPool> { &self.pool }
+        fn outgoing_delivery_failure_sink(&self) -> &Arc<DeliveryFailureSink> { &self.outgoing_delivery_failure_sink }
+        fn outgoing_drop_cooldown(&self) -> &DropCooldownTracker { &self.outgoing_drop_cooldown }        
         fn incoming_hot_buffer_sender(&self) -> &Arc<HotBufferSender> { &self.hot_tx }
         fn incoming_credit_manager(&self) -> &CreditManager { &self.credits }
         fn limits(&self) -> &ServerLimits { &self.limits }

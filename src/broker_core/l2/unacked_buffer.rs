@@ -1,4 +1,4 @@
-// arcella-broker/src/l2/unacked_buffer.rs
+// arcella-broker/src/broker_core/l2/unacked_buffer.rs
 //
 // Copyright (c) 2026 Arcella Team
 //
@@ -14,8 +14,9 @@
 //!
 //! # Why ordered storage instead of `sequence % capacity`
 //!
-//! `session_sequence` is shared by `Data` and `CreditGrant` (§13.1), but only
-//! `Data` occupies a slot. The sequence space is therefore **sparse**: with
+//! Per L2 §13.1 only `Data` consumes `session_sequence`, but the *stored*
+//! space can still be **sparse**: out-of-order Ack/Drop removal (cold
+//! custody, §9.4) and Resume replay (§13.7) leave holes in the window. With
 //! `hot_credit = 4` a session may legitimately hold `Data(1)` and `Data(6)`.
 //! A ring indexed by `sequence % capacity` assumes a dense space and fails in
 //! three ways:
@@ -51,14 +52,17 @@
 //! | `push` | O(1), no allocation (capacity reserved once) |
 //! | `acknowledge`, in-order (common case on an ordered stream) | O(1) |
 //! | `acknowledge`, out-of-order | O(log n) search + O(n) shift, n <= hot_credit |
+//! | `get_entry` | O(log n) search, clones one slot (Bytes refcount only) |
 //! | `base_sequence` | O(1) |
 //! | `get_unacked_frames` | O(n), already sorted |
 //!
 //! Retransmission must NOT go through `push`: a replayed frame keeps its
 //! original sequence and its slot (§13.6, §13.7).
 
+use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::protocol::Frame;
 
@@ -68,12 +72,35 @@ use crate::protocol::Frame;
 
 /// A sent-but-unacknowledged Data frame.
 ///
-/// Extension point: per-slot send timestamp (§13.6 retransmission timer) and
-/// the destination address (§7.4/§7.5 `seq -> address` mapping) belong here.
+/// Stores the destination address alongside the frame: the `seq -> address`
+/// mapping (§7.4/§7.5) is what allows an incoming `Ack`/`Drop` to identify
+/// the affected address for L3 notification and `drop_cooldown`.
+///
+/// Extension point: per-slot send timestamp (§13.6 retransmission timer).
 #[derive(Debug)]
 struct Slot {
     sequence: u64,
     frame: Frame,
+    address: Bytes,
+    first_sent_at: Instant,
+    retransmit_count: u32,
+}
+
+// ============================================================================
+// UnackedEntry
+// ============================================================================
+
+/// Snapshot of a stored slot, returned by [`UnackedBuffer::get_entry`].
+///
+/// Used by the Drop handler to notify L3 **before** the slot is released:
+/// §9.6.2 mandates the order `notify L3 -> remove slot -> free window`, so the
+/// lookup must be non-destructive.
+#[derive(Debug, Clone)]
+pub struct UnackedEntry {
+    pub sequence: u64,
+    pub address: Bytes,
+    pub frame: Frame,
+    pub retransmit_count: u32,
 }
 
 // ============================================================================
@@ -92,7 +119,7 @@ struct Slot {
 ///    allocation performed in `with_capacity` is never exceeded.
 /// 3. The window head is `slots.front()`; the occupancy is `slots.len()`.
 ///    Neither is cached: cached copies previously diverged from the contents
-///    whenever `CreditGrant` made the sequence space sparse.
+///    whenever out-of-order removal made the stored space sparse.
 #[derive(Debug)]
 struct UnackedBufferInner {
     slots: VecDeque<Slot>,
@@ -129,6 +156,9 @@ impl UnackedBufferInner {
 
     /// Appends a frame under an already assigned sequence number.
     ///
+    /// `address` is the destination extracted by L2 from the Message; it is
+    /// kept for the `seq -> address` mapping used by Ack/Drop handling.
+    ///
     /// `Full` is the only rejection reachable in a correct session; the writer
     /// observes it via `is_full()` *before* assignment (§13.3). A non-monotonic
     /// sequence is an implementation bug, reported as `SequenceTooOld`.
@@ -136,6 +166,7 @@ impl UnackedBufferInner {
         &mut self,
         sequence: u64,
         frame: Frame,
+        address: Bytes,
         capacity: usize,
     ) -> Result<(), UnackedBufferError> {
         if self.is_full(capacity) {
@@ -156,7 +187,13 @@ impl UnackedBufferInner {
             }
         }
 
-        self.slots.push_back(Slot { sequence, frame });
+        self.slots.push_back(Slot {
+            sequence, 
+            frame, 
+            address, 
+            first_sent_at: Instant::now(),
+            retransmit_count: 0,
+        });
         Ok(())
     }
 
@@ -178,6 +215,39 @@ impl UnackedBufferInner {
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    /// Non-destructive lookup by sequence number.
+    fn get(&self, sequence: u64) -> Option<UnackedEntry> {
+        let idx = self
+            .slots
+            .binary_search_by_key(&sequence, |s| s.sequence)
+            .ok()?;
+        let slot = &self.slots[idx];
+        Some(UnackedEntry {
+            sequence: slot.sequence,
+            address: slot.address.clone(),
+            frame: slot.frame.clone(),
+            retransmit_count: slot.retransmit_count,
+        })
+    }
+
+    /// Returns frames whose ack timeout has elapsed, for retransmission (§13.6).
+    fn get_timed_out_frames(&self, ack_timeout: Duration) -> Vec<(u64, Frame, Bytes, u32)> {
+        let now = Instant::now();
+        self.slots
+            .iter()
+            .filter(|s| now.duration_since(s.first_sent_at) >= ack_timeout)
+            .map(|s| (s.sequence, s.frame.clone(), s.address.clone(), s.retransmit_count))
+            .collect()
+    }
+
+    /// Resets the timer and increments retransmit count after a retransmission.
+    fn mark_retransmitted(&mut self, sequence: u64) {
+        if let Ok(idx) = self.slots.binary_search_by_key(&sequence, |s| s.sequence) {
+            self.slots[idx].first_sent_at = Instant::now();
+            self.slots[idx].retransmit_count += 1;
         }
     }
 }
@@ -223,6 +293,9 @@ impl UnackedBuffer {
 
     /// Stores a frame under an already assigned sequence number.
     ///
+    /// * `address` — destination address of this frame, retained for the
+    ///   `seq -> address` mapping (§7.4/§7.5).
+    ///
     /// # Contract
     ///
     /// Called strictly after `assign_sequence()` and only by the writer.
@@ -239,8 +312,13 @@ impl UnackedBuffer {
     /// # Performance
     ///
     /// O(1), no dynamic allocations.
-    pub fn push(&self, sequence: u64, frame: Frame) -> Result<(), UnackedBufferError> {
-        self.inner.lock().try_push(sequence, frame, self.capacity)
+    pub fn push(
+        &self,
+        sequence: u64,
+        frame: Frame,
+        address: Bytes,
+    ) -> Result<(), UnackedBufferError> {
+        self.inner.lock().try_push(sequence, frame, address, self.capacity)
     }
 
     /// Acknowledges a frame, removing it from the buffer.
@@ -259,12 +337,33 @@ impl UnackedBuffer {
         self.inner.lock().remove(sequence)
     } 
 
+    /// Non-destructive lookup of a stored frame (§9.6.2).
+    ///
+    /// The Drop handler calls this, notifies L3 with the address and the
+    /// original frame, and only then `remove`s the slot. Releasing the slot
+    /// without notifying L3 is forbidden.
+    ///
+    /// # Concurrency
+    ///
+    /// The lookup-then-remove pair is safe because the reader task is the sole
+    /// outcome handler of its direction: the writer only appends, so no
+    /// concurrent remover can make the entry vanish in between.
+    ///
+    /// # Performance
+    ///
+    /// O(log n) over the sorted window; cloning the entry only bumps `Bytes`
+    /// reference counts.
+    pub fn get_entry(&self, sequence: u64) -> Option<UnackedEntry> {
+        self.inner.lock().get(sequence)
+    }
+
     /// Returns all unacknowledged frames in ascending sequence order.
     ///
     /// Used by the retransmission timer and by Resume replay (§13.6, §13.7).
-    /// Every stored frame is returned regardless of how sparse the sequence
-    /// space is — `CreditGrant` gaps cannot hide a frame.
-    ///
+    /// Every stored frame is returned regardless of how sparse the stored
+    /// space is — holes left by out-of-order removal or Resume replay must
+    /// not hide a frame.
+    /// 
     /// # Performance
     ///
     /// O(n) over stored frames; no sorting pass is needed.
@@ -276,6 +375,12 @@ impl UnackedBuffer {
             .iter()
             .map(|s| (s.sequence, s.frame.clone()))
             .collect()
+    }
+
+    /// Returns all frames that have not been acknowledged within `ack_timeout`.
+    /// Used by the writer's retransmission timer (§13.6).
+    pub fn get_timed_out_frames(&self, ack_timeout: Duration) -> Vec<(u64, Frame, Bytes, u32)> {
+        self.inner.lock().get_timed_out_frames(ack_timeout)
     }
 
     /// Returns the smallest stored sequence number, or `None` if empty.
@@ -309,6 +414,26 @@ impl UnackedBuffer {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    pub fn remove_with_address(&self, sequence: u64) -> Option<Bytes> {
+        let mut inner = self.inner.lock();
+        
+        // Fast path: голова очереди
+        if inner.slots.front().is_some_and(|s| s.sequence == sequence) {
+            return inner.slots.pop_front().map(|slot| slot.address);
+        }
+
+        // Slow path: бинарный поиск
+        match inner.slots.binary_search_by_key(&sequence, |s| s.sequence) {
+            Ok(idx) => inner.slots.remove(idx).map(|slot| slot.address),
+            Err(_) => None,
+        }
+    }    
+
+    /// Marks a frame as retransmitted: resets its timer and bumps the counter.
+    pub fn mark_retransmitted(&self, sequence: u64) {
+        self.inner.lock().mark_retransmitted(sequence)
     }
 }
 
@@ -373,12 +498,16 @@ mod tests {
         Frame::new(FrameType::Data as u8, Bytes::from(payload.to_vec()))
     }
 
+    fn dummy_address() -> Bytes {
+        Bytes::from("test:address")
+    }    
+
     #[test]
     fn test_push_and_acknowledge() {
         let buffer = UnackedBuffer::new(4);
         
         for i in 1..=4 {
-            buffer.push(i, dummy_frame(b"test")).unwrap();
+            buffer.push(i, dummy_frame(b"test"), dummy_address()).unwrap();
         }
         
         assert_eq!(buffer.len(), 4);
@@ -396,7 +525,7 @@ mod tests {
         let buffer = UnackedBuffer::new(4);
         
         for i in 1..=4 {
-            buffer.push(i, dummy_frame(b"test")).unwrap();
+            buffer.push(i, dummy_frame(b"test"), dummy_address()).unwrap();
         }
         
         assert!(buffer.acknowledge(2)); // one slot freed, len = 3
@@ -404,7 +533,7 @@ mod tests {
         
         // seq 5..8 were CreditGrants: numbers consumed, no slots used.
         // The old ring computed 9 % 4 = 1 and collided with the still-unacked seq 1.
-        assert!(buffer.push(9, dummy_frame(b"next")).is_ok());
+        assert!(buffer.push(9, dummy_frame(b"next"), dummy_address()).is_ok());
         assert_eq!(buffer.len(), 4);
         
         assert_eq!(buffer.base_sequence(), Some(1));
@@ -415,8 +544,8 @@ mod tests {
     #[test]
     fn sparse_window_survives_head_removal() {
         let buffer = UnackedBuffer::new(4);
-        buffer.push(1, dummy_frame(b"a")).unwrap();
-        buffer.push(6, dummy_frame(b"b")).unwrap();
+        buffer.push(1, dummy_frame(b"a"), dummy_address()).unwrap();
+        buffer.push(6, dummy_frame(b"b"), dummy_address()).unwrap();
 
         assert!(buffer.remove(1));
         assert_eq!(buffer.len(), 1);
@@ -432,7 +561,7 @@ mod tests {
     fn get_unacked_frames_returns_all_frames() {
         let buffer = UnackedBuffer::new(4);
         for seq in [1u64, 40, 41, 1000] {
-            buffer.push(seq, dummy_frame(b"x")).unwrap();
+            buffer.push(seq, dummy_frame(b"x"), dummy_address()).unwrap();
         }
         let seqs: Vec<u64> = buffer.get_unacked_frames().iter().map(|(s, _)| *s).collect();
         assert_eq!(seqs, vec![1, 40, 41, 1000]);
@@ -442,7 +571,7 @@ mod tests {
     fn out_of_order_acknowledge() {
         let buffer = UnackedBuffer::new(4);
         for seq in [1u64, 3, 7, 9] {
-            buffer.push(seq, dummy_frame(b"x")).unwrap();
+            buffer.push(seq, dummy_frame(b"x"), dummy_address()).unwrap();
         }
         assert!(buffer.acknowledge(7));
         assert_eq!(buffer.base_sequence(), Some(1));
@@ -455,13 +584,13 @@ mod tests {
     #[test]
     fn non_monotonic_push_is_rejected() {
         let buffer = UnackedBuffer::new(4);
-        buffer.push(10, dummy_frame(b"x")).unwrap();
+        buffer.push(10, dummy_frame(b"x"), dummy_address()).unwrap();
         assert!(matches!(
-            buffer.push(9, dummy_frame(b"y")),
+            buffer.push(9, dummy_frame(b"y"), dummy_address()),
             Err(UnackedBufferError::SequenceTooOld { sequence: 9, base_sequence: 10 })
         ));
         assert!(matches!(
-            buffer.push(10, dummy_frame(b"y")),
+            buffer.push(10, dummy_frame(b"y"), dummy_address()),
             Err(UnackedBufferError::SequenceTooOld { .. })
         ));
         assert_eq!(buffer.len(), 1);
@@ -473,19 +602,51 @@ mod tests {
         let buffer = UnackedBuffer::new(capacity);
 
         for i in 1..=capacity as u64 {
-            buffer.push(i, dummy_frame(b"test")).unwrap();
+            buffer.push(i, dummy_frame(b"test"), dummy_address()).unwrap();
         }
         assert!(buffer.is_full());
 
         // Full is the only rejection, and the writer sees it BEFORE assignment.
-        let err = buffer.push(5, dummy_frame(b"overflow")).unwrap_err();
+        let err = buffer.push(5, dummy_frame(b"overflow"), dummy_address()).unwrap_err();
         assert!(matches!(err, UnackedBufferError::SlotOccupied { sequence: 5, .. }));
         assert_eq!(buffer.len(), capacity); // state unchanged, no allocation
 
         assert!(buffer.acknowledge(1));
         assert!(!buffer.is_full());
-        assert!(buffer.push(5, dummy_frame(b"success")).is_ok());
+        assert!(buffer.push(5, dummy_frame(b"success"), dummy_address()).is_ok());
         assert_eq!(buffer.len(), capacity);
+    }
+
+    /// §9.6.2: the Drop handler must be able to read the entry (address + frame)
+    /// without releasing the slot — L3 is notified strictly before removal.
+    #[test]
+    fn get_entry_is_non_destructive() {
+        let buffer = UnackedBuffer::new(4);
+        buffer.push(1, dummy_frame(b"a"), Bytes::from("addr:1")).unwrap();
+        buffer.push(2, dummy_frame(b"b"), Bytes::from("addr:2")).unwrap();
+
+        let entry = buffer.get_entry(2).expect("entry must be present");
+        assert_eq!(entry.sequence, 2);
+        assert_eq!(entry.address, Bytes::from("addr:2"));
+        assert_eq!(entry.frame.payload, Bytes::from("b"));
+
+        // Lookup alone must not free the window.
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.base_sequence(), Some(1));
+
+        assert!(buffer.remove(2));
+        assert!(buffer.get_entry(2).is_none());
+        assert_eq!(buffer.len(), 1);
+    }
+
+    #[test]
+    fn get_entry_absent_sequence_returns_none() {
+        let buffer = UnackedBuffer::new(4);
+        buffer.push(10, dummy_frame(b"x"), dummy_address()).unwrap();
+
+        assert!(buffer.get_entry(9).is_none());  // below the window
+        assert!(buffer.get_entry(11).is_none()); // never sent
+        assert_eq!(buffer.len(), 1);
     }
 
     /// Concurrent Ack processing (reader task) against a single pusher (writer).
@@ -508,7 +669,7 @@ mod tests {
         };
 
         for seq in 0..1000u64 {
-            while buffer.push(seq, dummy_frame(b"test")).is_err() {
+            while buffer.push(seq, dummy_frame(b"test"), dummy_address()).is_err() {
                 thread::yield_now();
             }
         }
@@ -524,7 +685,7 @@ mod tests {
 
         let buffer = Arc::new(UnackedBuffer::new(1024));
         for seq in 0..1024u64 {
-            buffer.push(seq, dummy_frame(b"test")).unwrap();
+            buffer.push(seq, dummy_frame(b"test"), dummy_address()).unwrap();
         }
 
         let handles: Vec<_> = (0..4u64)

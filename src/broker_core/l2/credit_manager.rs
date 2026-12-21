@@ -9,30 +9,36 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::protocol::payloads::CreditGrantPayload;
 use crate::protocol::ServerLimits;
 use super::CreditPool;
 
-/// Server-side credit manager for a single client session.
+/// Per-session credit manager, used by both the server and client contexts.
 ///
-/// Tracks the "shadow" credit counters that the server maintains to detect
-/// protocol violations by the client, together with the authoritative
-/// `total_returned` counters published to the peer via `CreditGrant`
-/// snapshots (L2 §7.3, §8.4.6).
+/// One instance serves both directions of the session:
 ///
-/// # Components
-///
-/// * `hot` / `cold` — the available-credit shadow counters. They decrease
-///   when an incoming `Data` frame is accepted and increase when the frame
-///   reaches a terminal outcome (`Ack`/`Drop`).
-/// * `total_returned_hot` / `total_returned_cold` — **authoritative**
-///   cumulative counters of credits returned to the peer for the whole
-///   session. They are incremented at the moment of the primary outcome
-///   (§9.2–9.5), never at snapshot publication time, and never decrease.
+/// * **Incoming direction** — the `hot` / `cold` shadow pools and the
+///   authoritative `total_returned_*` counters. The shadow pools decrease
+///   when an incoming `Data` frame is staged and increase at its terminal
+///   outcome (`Ack`/`Drop`); `total_returned_*` counts what we returned to
+///   the peer and is published via `CreditGrant` snapshots (L2 §7.3, §8.4.6).
+/// * **Outgoing direction** — the `applied_returned_*` watermarks, i.e. the
+///   peer's cumulative returns to us. They are reconciliation state only:
+///   the sender's window is `hot_credit − UnackedBuffer.len()` (§8.4.3).
 ///
 /// # Conservativeness bounds (§7.3, §8.4.6)
 ///
 /// * `total_returned(hot)` ≤ number of frames with a primary `Ack`/`Drop`
 /// * `total_returned(cold)` ≤ number of released cold-pool cells (Stage 10)
+///
+/// # Metrics (§15.3, Stage 6.3: atomic counters + tracing events)
+///
+/// * `credit_conservativeness_violations` — grants rejected for violating
+///   the §7.3 bounds. Expected to stay 0; a non-zero value is an
+///   implementation bug on the peer side.
+/// * `credit_grants_stale_ignored` — snapshots that did not advance the
+///   applied watermark (reorders, duplicates, periodic refresh
+///   republications per §8.5, and the initial zero snapshot).
 ///
 /// # Thread Safety
 ///
@@ -62,6 +68,14 @@ pub struct CreditManager {
 
     /// Last applied incoming cold `CreditGrant` total (Stage 10).
     applied_returned_cold: AtomicU64,
+
+    /// Grants rejected for violating the §7.3 conservativeness bounds
+    /// (§15.3 `credit_conservativeness_violations`). Expected to stay 0.
+    conservativeness_violations: AtomicU64,
+
+    /// Snapshots ignored by the max-based rule because they did not advance
+    /// the applied watermark (§15.3 `credit_grants_stale_ignored`).
+    grants_stale_ignored: AtomicU64,
 }
 
 impl CreditManager {
@@ -77,6 +91,8 @@ impl CreditManager {
             total_returned_cold: AtomicU64::new(0),
             applied_returned_hot: AtomicU64::new(0),
             applied_returned_cold: AtomicU64::new(0),
+            conservativeness_violations: AtomicU64::new(0),
+            grants_stale_ignored: AtomicU64::new(0),
         }
     }
 
@@ -131,13 +147,18 @@ impl CreditManager {
     ///
     /// Returns `Ok(())` when the grant is accepted (including when it is
     /// stale/duplicate and simply ignored). Returns `Err(reason)` when the
-    /// grant violates the conservativeness bounds (§7.3 invariants):
+    /// grant violates the conservativeness bounds (§7.3 invariants) or
+    /// carries an unknown `credit_type`:
     ///
     /// * `total_returned > last_sent_sequence` — the peer claims to have
     ///   returned more credits than we ever assigned; a protocol violation.
+    ///   Counted as `credit_conservativeness_violations` (§15.3); the caller
+    ///   owes the peer `Error(protocol_violation)` + teardown.
     ///
-    /// * `total_returned < applied_returned` — out-of-order snapshot;
-    ///   ignored without touching `applied_returned` (the max-based rule).
+    /// * `total_returned <= applied_returned` — stale, duplicate or refresh
+    ///   snapshot; ignored without touching `applied_returned` (the max-based
+    ///   rule) and counted as `credit_grants_stale_ignored` (§15.3). The
+    ///   initial zero snapshot is a no-op and is counted the same way.
     ///
     /// The sender's outgoing window is NOT affected — it is determined by
     /// `hot_credit − UnackedBuffer.len()` (§8.1.1, §8.4.3), not by grants.
@@ -147,48 +168,77 @@ impl CreditManager {
         total_returned: u64,
         last_sent_sequence: u64,
     ) -> Result<(), &'static str> {
-        use std::sync::atomic::Ordering;
-
         // Conservativeness bound (§7.3): the peer cannot have returned more
         // than we ever assigned.
         if total_returned > last_sent_sequence {
+            let total = self
+                .conservativeness_violations
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            // No lock is held here (pure atomics), so emitting the event
+            // inline is safe; the caller still performs the teardown.
+            tracing::error!(
+                credit_type,
+                total_returned,
+                last_sent_sequence,
+                violations_total = total,
+                "CreditGrant violates conservativeness bounds (§7.3)"
+            );
             return Err("total_returned exceeds last_sent_sequence");
         }
 
         match credit_type {
-            crate::protocol::payloads::CreditGrantPayload::CREDIT_TYPE_HOT => {
-                let applied = self.applied_returned_hot.load(Ordering::Relaxed);
-                if total_returned < applied {
-                    // Stale / out-of-order snapshot — ignore silently.
-                    return Ok(());
-                }
-                // max-based application: idempotent under reorder/duplicate.
-                self.applied_returned_hot.fetch_max(total_returned, Ordering::Relaxed);
+            CreditGrantPayload::CREDIT_TYPE_HOT => {
+                self.apply_snapshot(&self.applied_returned_hot, total_returned);
                 Ok(())
             }
-            crate::protocol::payloads::CreditGrantPayload::CREDIT_TYPE_COLD => {
-                let applied = self.applied_returned_cold.load(Ordering::Relaxed);
-                if total_returned < applied {
-                    return Ok(());
-                }
-                self.applied_returned_cold.fetch_max(total_returned, Ordering::Relaxed);
+            CreditGrantPayload::CREDIT_TYPE_COLD => {
+                self.apply_snapshot(&self.applied_returned_cold, total_returned);
                 Ok(())
             }
             _ => Err("unknown credit_type"),
         }
     }
 
+    /// Max-based snapshot application shared by both credit types (§7.3).
+    /// A snapshot that does not advance the watermark is a no-op: it is
+    /// counted (`credit_grants_stale_ignored`) and ignored.
+    fn apply_snapshot(&self, applied: &AtomicU64, total_returned: u64) {
+        let current = applied.load(Ordering::Relaxed);
+        if total_returned <= current {
+            self.grants_stale_ignored.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Idempotent under reorder/duplicate even if a concurrent applier
+        // advanced the watermark between the load and this call.
+        applied.fetch_max(total_returned, Ordering::Relaxed);
+    }
+
     /// Last applied hot `CreditGrant` total (diagnostics / reconciliation).
     #[inline]
     pub fn applied_returned_hot(&self) -> u64 {
-        self.applied_returned_hot.load(std::sync::atomic::Ordering::Relaxed)
+        self.applied_returned_hot.load(Ordering::Relaxed)
     }
 
     /// Last applied cold `CreditGrant` total (Stage 10).
     #[inline]
     pub fn applied_returned_cold(&self) -> u64 {
-        self.applied_returned_cold.load(std::sync::atomic::Ordering::Relaxed)
+        self.applied_returned_cold.load(Ordering::Relaxed)
     }    
+
+    /// Grants rejected for §7.3 bound violations
+    /// (§15.3 `credit_conservativeness_violations`). Expected to stay 0.
+    #[inline]
+    pub fn conservativeness_violations(&self) -> u64 {
+        self.conservativeness_violations.load(Ordering::Relaxed)
+    }
+
+    /// Snapshots ignored as stale/duplicate/refresh
+    /// (§15.3 `credit_grants_stale_ignored`).
+    #[inline]
+    pub fn grants_stale_ignored(&self) -> u64 {
+        self.grants_stale_ignored.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]
@@ -333,5 +383,96 @@ mod tests {
         }
 
         assert_eq!(mgr.total_returned_hot(), 8000);
+    }
+
+    // ── CreditGrant application (§7.3) ──────────────────────────
+
+    #[test]
+    fn grant_advances_applied_watermark() {
+        let mgr = CreditManager::new(&make_limits(4, 2));
+
+        assert!(mgr
+            .apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_HOT, 3, 10)
+            .is_ok());
+        assert_eq!(mgr.applied_returned_hot(), 3);
+        assert_eq!(mgr.grants_stale_ignored(), 0);
+        assert_eq!(mgr.conservativeness_violations(), 0);
+    }
+
+    /// Stale (reordered) and duplicate/refresh (equal) snapshots are no-ops
+    /// and are counted; the cold branch behaves symmetrically.
+    #[test]
+    fn stale_and_duplicate_grants_are_ignored_and_counted() {
+        let mgr = CreditManager::new(&make_limits(4, 2));
+
+        mgr.apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_HOT, 5, 10)
+            .unwrap();
+
+        // Stale: out-of-order snapshot below the watermark.
+        assert!(mgr
+            .apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_HOT, 3, 10)
+            .is_ok());
+        assert_eq!(mgr.applied_returned_hot(), 5);
+
+        // Duplicate / refresh republication: equal to the watermark.
+        assert!(mgr
+            .apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_HOT, 5, 10)
+            .is_ok());
+        assert_eq!(mgr.applied_returned_hot(), 5);
+        assert_eq!(mgr.grants_stale_ignored(), 2);
+
+        // Cold branch is symmetric.
+        mgr.apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_COLD, 2, 10)
+            .unwrap();
+        assert!(mgr
+            .apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_COLD, 1, 10)
+            .is_ok());
+        assert_eq!(mgr.applied_returned_cold(), 2);
+        assert_eq!(mgr.grants_stale_ignored(), 3);
+    }
+
+    /// The initial zero snapshot (§9.1) is a legal no-op: accepted,
+    /// counted as ignored, watermark untouched.
+    #[test]
+    fn initial_zero_grant_is_a_noop_snapshot() {
+        let mgr = CreditManager::new(&make_limits(4, 2));
+
+        assert!(mgr
+            .apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_HOT, 0, 0)
+            .is_ok());
+        assert_eq!(mgr.applied_returned_hot(), 0);
+        assert_eq!(mgr.grants_stale_ignored(), 1);
+        assert_eq!(mgr.conservativeness_violations(), 0);
+    }
+
+    /// §7.3 bound violation: rejected, counted, watermark untouched.
+    #[test]
+    fn bound_violation_is_counted_and_rejected() {
+        let mgr = CreditManager::new(&make_limits(4, 2));
+
+        let err = mgr
+            .apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_HOT, 11, 10)
+            .unwrap_err();
+        assert!(err.contains("last_sent_sequence"));
+        assert_eq!(mgr.conservativeness_violations(), 1);
+        assert_eq!(mgr.applied_returned_hot(), 0);
+
+        // Cold branch enforces the same bound.
+        assert!(mgr
+            .apply_credit_grant(CreditGrantPayload::CREDIT_TYPE_COLD, 1, 0)
+            .is_err());
+        assert_eq!(mgr.conservativeness_violations(), 2);
+        assert_eq!(mgr.applied_returned_cold(), 0);
+    }
+
+    /// An unknown credit_type is a protocol error, but not a
+    /// conservativeness bound violation: the metric must stay 0.
+    #[test]
+    fn unknown_credit_type_is_not_a_conservativeness_violation() {
+        let mgr = CreditManager::new(&make_limits(4, 2));
+
+        assert!(mgr.apply_credit_grant(0x7f, 1, 10).is_err());
+        assert_eq!(mgr.conservativeness_violations(), 0);
+        assert_eq!(mgr.grants_stale_ignored(), 0);
     }
 }
