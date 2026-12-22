@@ -12,10 +12,10 @@ mod tests {
     use bytes::{Buf, BufMut, Bytes, BytesMut};
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::tempdir;
     use tokio::net::UnixStream;
     use tokio::time::{Duration, Instant, sleep, timeout, timeout_at};
-    use tokio::sync::Mutex;
 
     use crate::broker_core::{
         IngressBridge,
@@ -38,6 +38,7 @@ mod tests {
         payloads::{
             HelloPayload,
             WelcomePayload,
+            AcknowledgePayload,
             AuthResponsePayload,
             AuthResultPayload,
             CreditGrantPayload,
@@ -188,57 +189,6 @@ mod tests {
 
         Ok((endpoint, welcome, hot_rx))
     }
-
-    /// Handshake over a bare transport, without building an `IPCEndpoint`.
-    ///
-    /// Needed by tests that drive `session_sequence` manually: `send_raw_frame`
-    /// refuses Data, so a malformed sequence can only be injected this way.
-    /// The initial CreditGrant exchange is done here because the server waits
-    /// for the peer's snapshot right after AuthResult (§9.1).
-    async fn raw_handshake(
-        socket_path: &Path,
-    ) -> (IPCFramedStream<UnixStream>, WelcomePayload) {
-        let connector = UdsConnector::new(socket_path);
-        let stream = connector.connect().await.unwrap();
-        let mut transport = IPCFramedStream::new(stream);
-
-        let hello = HelloPayload {
-            protocol_version: L2_PROTOCOL_VERSION,
-            client_id: Bytes::from("test-client"),
-            algorithm: 0x00,
-            auth_data: Bytes::from("test"),
-            capabilities: 0,
-        };
-        transport.send(Frame::new(FrameType::Hello as u8, hello.encode())).await.unwrap();
-
-        let welcome_frame = transport.recv().await.unwrap().unwrap();
-        assert_eq!(welcome_frame.frame_type, FrameType::Welcome as u8);
-        let welcome = WelcomePayload::decode(&mut welcome_frame.payload.clone()).unwrap();
-
-        let auth_response = AuthResponsePayload {
-            session_id: welcome.session_id,
-            client_nonce: [0xCC; 32],
-            response: Bytes::new(),
-        };
-        transport.send(Frame::new(FrameType::AuthResponse as u8, auth_response.encode()))
-            .await.unwrap();
-
-        let auth_result_frame = transport.recv().await.unwrap().unwrap();
-        let auth_result =
-            AuthResultPayload::decode(&mut auth_result_frame.payload.clone()).unwrap();
-        assert_eq!(auth_result.status, 0);
-
-        // Initial snapshot: total_returned = 0. Anything above last_sent_sequence
-        // (still 0 here) violates the §7.3 boundary.
-        let cg = CreditGrantPayload::hot(0, 0, Bytes::new());
-        transport.send(Frame::new(FrameType::CreditGrant as u8, cg.encode().unwrap()))
-            .await.unwrap();
-
-        let server_cg = transport.recv().await.unwrap().unwrap();
-        assert_eq!(server_cg.frame_type, FrameType::CreditGrant as u8);
-
-        (transport, welcome)
-    }    
 
     // =========================================================================
     // Tests
@@ -573,9 +523,16 @@ mod tests {
             
             match frame.frame_type {
                 t if t == FrameType::Acknowledge as u8 => {
-                    let mut payload = frame.payload.clone();
-                    let ack_seq = payload.get_u64_le();
+                    let mut p = frame.payload.clone();
+                    let ack = AcknowledgePayload::decode(&mut p)
+                        .expect("Failed to decode Acknowledge payload");
                     
+                    let ack_seq = match ack {
+                        AcknowledgePayload::Single { sequence } => sequence,
+                        AcknowledgePayload::Cumulative { cumulative_sequence } => cumulative_sequence,
+                        _ => panic!("Unexpected ack mode in test"),
+                    };
+
                     if ack_seq == seq1 || ack_seq == seq2 {
                         endpoint.acknowledge(ack_seq);
                         acks_received += 1;
@@ -624,8 +581,17 @@ mod tests {
             }
             
             assert_eq!(final_frame.frame_type, FrameType::Acknowledge as u8);
-            let mut final_payload = final_frame.payload.clone();
-            assert_eq!(final_payload.get_u64_le(), seq3);
+            let mut p = final_frame.payload.clone();
+            let final_ack = AcknowledgePayload::decode(&mut p)
+                .expect("Failed to decode final Acknowledge payload");
+                
+            let final_seq = match final_ack {
+                AcknowledgePayload::Single { sequence } => sequence,
+                AcknowledgePayload::Cumulative { cumulative_sequence } => cumulative_sequence,
+                _ => panic!("Unexpected ack mode in test"),
+            };
+            
+            assert_eq!(final_seq, seq3);
             break;
         }
         
@@ -671,7 +637,7 @@ mod tests {
                 session_ttl_ms: 60_000,
                 ..ServerLimits::default()
             },
-            session_timeout_ms: 5000,
+            session_timeout_ms: 5_000,
             gc_interval_ms: 1000,
             ..Default::default()
         };
@@ -745,8 +711,20 @@ mod tests {
 
             match frame.frame_type {
                 t if t == FrameType::Acknowledge as u8 => {
+                    // Parse using the new AcknowledgePayload format
                     let mut p = frame.payload.clone();
-                    acked.push(p.get_u64_le());
+                    let ack_payload = AcknowledgePayload::decode(&mut p)
+                        .expect("Failed to decode Acknowledge payload");
+
+                    match ack_payload {
+                        AcknowledgePayload::Single { sequence } => {
+                            acked.push(sequence);
+                        }   
+                        AcknowledgePayload::Cumulative { cumulative_sequence: _ } => {
+                            panic!("Unexpected Cumulative ack in this test");
+                        }
+                        _ => panic!("Unexpected ack mode"),
+                    }
                 }
                 t if t == FrameType::Drop as u8 => {
                     let mut p = frame.payload.clone();
@@ -781,10 +759,19 @@ mod tests {
                 .expect("session must survive a blocked address");
             
             if frame.frame_type == FrameType::Acknowledge as u8 {
-                let mut ack_payload = frame.payload.clone();
-                if ack_payload.get_u64_le() == 6 {
-                    break;
+                let mut p = frame.payload.clone();
+                let ack_payload = AcknowledgePayload::decode(&mut p)
+                    .expect("Failed to decode Acknowledge payload");
+                match ack_payload {
+                    AcknowledgePayload::Single { sequence } if sequence == 6 => {
+                        break;
+                    }
+                    _ => {
+                        // Ignore other acks (e.g. Cumulative or for different sequences)
+                        continue;
+                    }
                 }
+
             } else if frame.frame_type == FrameType::CreditGrant as u8 {
                 // Skip intermediate grants
                 continue;
@@ -817,8 +804,8 @@ mod tests {
 
         // Phase 0: Setup
         let phase_start = Instant::now();
-        let total_messages: u64 = 10_000;
-        let hot_credit = 100;
+        let total_messages: u64 = 50_000;
+        let hot_credit = 1000;
 
         let temp_dir = tempdir().unwrap();
         let socket_path = temp_dir.path().join("test.sock.8");
@@ -858,8 +845,8 @@ mod tests {
             Bytes::from("payload"),
         );
 
-        let sent_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let ack_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sent_count = Arc::new(AtomicU64::new(0));
+        let ack_count = Arc::new(AtomicU64::new(0));
         
         let sent_count_clone = Arc::clone(&sent_count);
         let ack_count_clone = Arc::clone(&ack_count);
@@ -880,7 +867,7 @@ mod tests {
                 match writer.send_data(address.clone(), &[msg.clone()]).await {
                     Ok(_) => { 
                         current_seq += 1; 
-                        sent_count_clone.store(current_seq, std::sync::atomic::Ordering::SeqCst);
+                        sent_count_clone.store(current_seq, Ordering::SeqCst);
                     }
                     Err(TransportError::UnackedBuffer(_)) | Err(TransportError::Protocol(_)) => {
                         sleep(Duration::from_millis(1)).await;
@@ -894,23 +881,70 @@ mod tests {
         // Receiver task: reads Acks and frees slots in UnackedBuffer
         let receiver_task = tokio::spawn(async move {
             let mut local_acks = 0;
+            let mut credit_grants = 0;
+
             loop {
-                match reader.recv().await {
-                    Ok(Some(frame)) if frame.frame_type == FrameType::Acknowledge as u8 => {
-                        let mut payload = frame.payload.clone();
-                        let seq = payload.get_u64_le();
-                        reader.acknowledge(seq);   // EndpointStateExt — доступен на reader
-                        local_acks += 1;
-                        ack_count_clone.store(local_acks, std::sync::atomic::Ordering::SeqCst);
-                        if local_acks == total_messages {
-                            break;
+                let frame_result = timeout(Duration::from_secs(30), reader.recv()).await;
+
+                match frame_result {
+                    Ok(Ok(Some(frame))) => {
+                        if frame.frame_type == FrameType::Acknowledge as u8 {
+                            let mut p = frame.payload.clone();
+                            let ack = AcknowledgePayload::decode(&mut p)
+                                .expect("Failed to decode Acknowledge payload");
+                            
+                            // Free slots through the buffer directly: a CumulativeAck resolves
+                            // a whole prefix, not a single sequence.
+                            let removed = match ack {
+                                AcknowledgePayload::Single { sequence } => {
+                                    if reader.unacked_buffer().acknowledge(sequence) { 1 } else { 0 }
+                                }
+                                AcknowledgePayload::Cumulative { cumulative_sequence } => {
+                                    reader.unacked_buffer().acknowledge_cumulative(cumulative_sequence)
+                                }
+                                _ => panic!("Unexpected ack mode in test"),
+                            };
+                                                    
+                            if removed > 0 {
+                                reader.outgoing_credit_pool().replenish_multiple(removed as u32);
+                                local_acks += removed as u64;
+                                ack_count_clone.store(local_acks, Ordering::SeqCst);
+                            }
+                            
+                            if local_acks == total_messages {
+                                tracing::info!(
+                                    credit_grants_received = credit_grants,
+                                    "All acks received"
+                                );
+                                break;
+                            }
+                        } else if frame.frame_type == FrameType::CreditGrant as u8 {
+                            // Логируем CreditGrant для наблюдаемости
+                            credit_grants += 1;
+                            if credit_grants <= 5 || credit_grants % 100 == 0 {
+                                tracing::debug!(
+                                    credit_grants_received = credit_grants,
+                                    "Received CreditGrant"
+                                );
+                            }
+                        } else {
+                            tracing::warn!(
+                                frame_type = frame.frame_type,
+                                "Unexpected frame type in receiver"
+                            );
                         }
                     }
-                    Ok(None) | Err(_) => break,
-                    _ => {
-                        // Игнорируем CreditGrant и Ping. 
-                        // CreditGrant — это просто снапшот, окно отправителя восстанавливается через Ack.
-                        // Ping от сервера не придет, т.к. интервал 15с, а тест занимает ~1с.
+                    Ok(Ok(None)) => {
+                        tracing::error!("Connection closed unexpectedly");
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        tracing::error!("Error receiving frame: {:?}", e);
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::error!("Timeout waiting for frames");
+                        panic!("Timeout waiting for frames after 30 seconds");
                     }
                 }
             }
@@ -920,7 +954,7 @@ mod tests {
         // Give client time to hit the backpressure limit
         sleep(Duration::from_millis(200)).await;
         
-        let sent_so_far = sent_count.load(std::sync::atomic::Ordering::SeqCst);
+        let sent_so_far = sent_count.load(Ordering::SeqCst);
         // Client should be blocked by hot_credit limit (5), server is too slow to send Acks
         assert!(sent_so_far <= hot_credit as u64, "Client should be blocked by hot_credit limit (5), but sent {}", sent_so_far);
         
@@ -952,8 +986,8 @@ mod tests {
 
         // Phase 2: Final checks
         let phase_start = Instant::now();
-        let final_sent = sent_count.load(std::sync::atomic::Ordering::SeqCst);
-        let final_acked = ack_count.load(std::sync::atomic::Ordering::SeqCst);
+        let final_sent = sent_count.load(Ordering::SeqCst);
+        let final_acked = ack_count.load(Ordering::SeqCst);
 
         assert_eq!(final_sent, total_messages, "All 10,000 frames must be sent");
         assert_eq!(final_acked, total_messages, "All 10,000 frames must be acknowledged");
@@ -1057,8 +1091,17 @@ mod tests {
 
         let ack = endpoint.recv().await.unwrap().unwrap();
         assert_eq!(ack.frame_type, FrameType::Acknowledge as u8);
+        
         let mut ack_payload = ack.payload.clone();
-        assert_eq!(ack_payload.get_u64_le(), seq);
+        let parsed_ack = AcknowledgePayload::decode(&mut ack_payload)
+            .expect("Failed to decode Acknowledge payload");
+            
+        let ack_seq = match parsed_ack {
+            AcknowledgePayload::Single { sequence } => sequence,
+            _ => panic!("Expected Single Acknowledge mode"),
+        };
+        
+        assert_eq!(ack_seq, seq);
 
         server.shutdown();
         let _ = server_handle.await;

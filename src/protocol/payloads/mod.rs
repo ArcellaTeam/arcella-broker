@@ -27,17 +27,18 @@
 //!
 //! # Payload catalogue
 //!
-//! | Frame          | Code   | Direction        | Module          |
-//! |----------------|--------|------------------|-----------------|
-//! | `Hello`        | `0x00` | Client -> Server  | [`hello`]       |
-//! | `Welcome`      | `0x01` | Server -> Client  | [`welcome`]     |
-//! | `CreditGrant`  | `0x02` | Bidirectional    | [`credit_grant`]|
-//! | `AuthResponse` | `0x05` | Client -> Server  | [`auth_response`]|
-//! | `AuthResult`   | `0x06` | Server -> Client  | [`auth_result`] |
-//! | `Subscribe`    | `0x20` | Client -> Server  | [`subscribe`]   |
-//! | `Unsubscribe`  | `0x21` | Client -> Server  | [`unsubscribe`] |
-//! | `SubscribeAck` | `0x22` | Server -> Client  | [`subscribe_ack`]|
-//! | `Data`         | `0xfe` | Bidirectional    | [`data`]        |
+//! | Frame          | Code   | Direction        | Module           |
+//! |----------------|--------|------------------|------------------|
+//! | `Hello`        | `0x00` | Client -> Server | [`hello`]        |
+//! | `Welcome`      | `0x01` | Server -> Client | [`welcome`]      |
+//! | `CreditGrant`  | `0x02` | Bidirectional    | [`credit_grant`] |
+//! | `Acknowledge`  | `0x03` | Bidirectional    | [`acknowledge`]  |
+//! | `AuthResponse` | `0x05` | Client -> Server | [`auth_response`]|
+//! | `AuthResult`   | `0x06` | Server -> Client | [`auth_result`]  |
+//! | `Subscribe`    | `0x20` | Client -> Server | [`subscribe`]    |
+//! | `Unsubscribe`  | `0x21` | Client -> Server | [`unsubscribe`]  |
+//! | `SubscribeAck` | `0x22` | Server -> Client | [`subscribe_ack`]|
+//! | `Data`         | `0xfe` | Bidirectional    | [`data`]         |
 //!
 //! Payloads of the remaining service frames (`Acknowledge`, `Drop`, `Close`,
 //! `Ping`/`Pong`, `Error`, `Resume`/`Resumed`) are added here as the
@@ -76,6 +77,7 @@ use thiserror::Error;
 mod hello;
 mod welcome;
 mod credit_grant;
+mod acknowledge;
 mod auth_response;
 mod auth_result;
 mod subscribe;
@@ -86,6 +88,7 @@ mod data;
 pub use hello::*;
 pub use welcome::*;
 pub use credit_grant::*;
+pub use acknowledge::*;
 pub use auth_response::*;
 pub use auth_result::*;
 pub use subscribe::*;
@@ -140,6 +143,15 @@ pub enum PayloadError {
     /// `TransportError::Protocol` via the `From` mechanism.
     #[error("CreditGrant payload (0x02): {0}")]
     CreditGrant(#[from] CreditGrantPayloadError),
+
+    /// Error parsing/encoding an `Acknowledge` payload (`0x03`).
+    ///
+    /// Occurs when the binary format is violated: insufficient buffer size,
+    /// unknown mode (0x4-0xF), invalid `block_count` for Single/Cumulative modes,
+    /// or unsorted/overlapping blocks. Reserved modes are handled by the
+    /// connection handler (§7.4.4.9), not here.
+    #[error("Acknowledge payload (0x03): {0}")]
+    Acknowledge(#[from] AcknowledgePayloadError),
 
     /// Error parsing/encoding an `AuthResponse` payload (`0x05`).
     ///

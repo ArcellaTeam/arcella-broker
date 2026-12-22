@@ -186,6 +186,9 @@ pub enum ControlCommand {
     /// `sequence` is the **peer's** sequence number.
     Ack { sequence: u64 },
 
+    /// Cumulative ack
+    CumulativeAck { cumulative_sequence: u64 }, 
+
     /// Report a discarded incoming `Data` frame (0x04).
     ///
     /// `reason` per L2 spec 7.5: `0 = ttl_expired`, `1 = buffer_overflow`,
@@ -330,6 +333,11 @@ impl ControlRx {
         // Split the borrow explicitly: the handler of one branch touches the
         // other lane while its future is still alive.
         let Self { reliable, pong, .. } = self;
+        
+        match reliable.try_recv() {
+            Ok(c) => return Some(c),
+            Err(_) => {}
+        }
 
         tokio::select! {
             biased;

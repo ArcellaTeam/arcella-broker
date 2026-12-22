@@ -7,6 +7,7 @@
 // This file may not be copied, modified, or distributed
 // except according to those terms.
 
+mod ack_coalescer;
 mod credit_manager;
 mod credit_pool;
 mod delivery_failure;
@@ -17,6 +18,7 @@ mod outcome_journal;
 mod session;
 mod unacked_buffer;
 
+pub use ack_coalescer::{AckAction, AckCoalescer, DEFAULT_ACK_FLUSH_INTERVAL_MS};
 pub use credit_manager::CreditManager;
 pub use credit_pool::CreditPool;
 pub use delivery_failure::{DeliveryFailure, DeliveryFailureSink, DropReason};

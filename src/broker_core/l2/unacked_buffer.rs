@@ -250,6 +250,21 @@ impl UnackedBufferInner {
             self.slots[idx].retransmit_count += 1;
         }
     }
+
+    /// Removes all frames with `sequence <= max_sequence`.
+    ///
+    /// Returns the number of removed slots (for credit replenishment).
+    ///
+    /// Since `slots` is sorted by ascending sequence, removal is a prefix
+    /// pop — O(k) where k is the number of acknowledged frames.
+    fn acknowledge_cumulative(&mut self, max_sequence: u64) -> usize {
+        let mut removed = 0;
+        while self.slots.front().is_some_and(|s| s.sequence <= max_sequence) {
+            self.slots.pop_front();
+            removed += 1;
+        }
+        removed
+    }    
 }
 
 // ============================================================================
@@ -434,6 +449,23 @@ impl UnackedBuffer {
     /// Marks a frame as retransmitted: resets its timer and bumps the counter.
     pub fn mark_retransmitted(&self, sequence: u64) {
         self.inner.lock().mark_retransmitted(sequence)
+    }
+
+    /// Acknowledges all frames with `sequence <= max_sequence` (cumulative mode).
+    ///
+    /// Returns the number of removed slots — used by the caller to replenish
+    /// the outgoing credit pool by the same amount (`replenish_multiple`).
+    ///
+    /// Idempotent: calling twice with the same `max_sequence` returns 0 the
+    /// second time. Duplicate cumulative Acks from the peer are therefore safe.
+    ///
+    /// # Performance
+    ///
+    /// O(k) where k is the number of acknowledged frames. On an ordered stream
+    /// with in-order Acks this is typically the whole buffer, which is still
+    /// O(hot_credit) and thus O(1) per session.
+    pub fn acknowledge_cumulative(&self, max_sequence: u64) -> usize {
+        self.inner.lock().acknowledge_cumulative(max_sequence)
     }
 }
 
@@ -703,4 +735,70 @@ mod tests {
         }
         assert_eq!(buffer.len(), 0);
     }
+
+    #[test]
+    fn test_acknowledge_cumulative_removes_prefix() {
+        let buffer = UnackedBuffer::new(8);
+        for seq in [1u64, 2, 3, 5, 7, 10] {
+            buffer.push(seq, dummy_frame(b"x"), dummy_address()).unwrap();
+        }
+
+        let removed = buffer.acknowledge_cumulative(5);
+        assert_eq!(removed, 4); // 1, 2, 3, 5 removed
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.base_sequence(), Some(7));
+    }
+
+    #[test]
+    fn test_acknowledge_cumulative_idempotent() {
+        let buffer = UnackedBuffer::new(4);
+        for seq in [1u64, 2, 3, 4] {
+            buffer.push(seq, dummy_frame(b"x"), dummy_address()).unwrap();
+        }
+
+        assert_eq!(buffer.acknowledge_cumulative(3), 3);
+        assert_eq!(buffer.acknowledge_cumulative(3), 0); // idempotent
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.base_sequence(), Some(4));
+    }
+
+    #[test]
+    fn test_acknowledge_cumulative_below_base_returns_zero() {
+        let buffer = UnackedBuffer::new(4);
+        buffer.push(10, dummy_frame(b"x"), dummy_address()).unwrap();
+        buffer.push(20, dummy_frame(b"y"), dummy_address()).unwrap();
+
+        assert_eq!(buffer.acknowledge_cumulative(5), 0); // below everything
+        assert_eq!(buffer.len(), 2);
+    }
+
+    #[test]
+    fn test_acknowledge_cumulative_all() {
+        let buffer = UnackedBuffer::new(4);
+        for seq in [1u64, 2, 3, 4] {
+            buffer.push(seq, dummy_frame(b"x"), dummy_address()).unwrap();
+        }
+
+        assert_eq!(buffer.acknowledge_cumulative(100), 4);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.base_sequence(), None);
+    }
+
+    #[test]
+    fn test_acknowledge_cumulative_sparse_window() {
+        // Regression: holes left by out-of-order Ack must not prevent
+        // cumulative ack from consuming the prefix.
+        let buffer = UnackedBuffer::new(8);
+        for seq in [1u64, 2, 3, 5, 8, 10] {
+            buffer.push(seq, dummy_frame(b"x"), dummy_address()).unwrap();
+        }
+        // Remove seq 2 out-of-order first
+        buffer.acknowledge(2);
+
+        // Now cumulative up to 5 should remove 1, 3, 5 (2 already gone)
+        let removed = buffer.acknowledge_cumulative(5);
+        assert_eq!(removed, 3);
+        assert_eq!(buffer.len(), 2); // 8, 10 remain
+        assert_eq!(buffer.base_sequence(), Some(8));
+    }    
 }

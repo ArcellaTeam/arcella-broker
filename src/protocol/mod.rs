@@ -19,11 +19,12 @@ pub mod utils;
 pub use frame::{
     Frame, 
     FrameType,
-    CRC_SIZE,
+    CHECKSUM_SIZE,
     FRAME_HEADER_SIZE, 
     FRAME_MAX_PAYLOAD_LENGTH, 
     FRAME_OVERHEAD,
     create_ack_frame,
+    create_cumulative_ack_frame,
     create_drop_frame,
     create_error_frame,
 };
