@@ -216,15 +216,19 @@ where
             .l2_state()
             .advance_last_resolved(session_sequence);
 
-            // Return the hot credit to the local CreditManager so the server can
+        // Return the hot credit to the local CreditManager so the server can
         // accept new incoming frames. This is distinct from the CreditGrant
         // snapshot sent to the peer (§9.2, §9.4).
-        self.session_ctx.incoming_credit_manager().replenish_hot_credit();
+        self.session_ctx.incoming_credit_manager().hot().replenish();
 
-        // Signal the coalescer to publish a CreditGrant snapshot to the peer.
-        // TODO (Stage 6.3, task 9): increment the authoritative `total_returned(hot)`
-        // atomic counter here (§8.4.6).
-        self.coalescer.defer_hot_credit(1);
+        // Authoritative `total_returned(hot)` increment (§8.4.6): this IS the
+        // primary outcome moment. The counter lives in CreditManager and is
+        // read by the writer at snapshot publication time.
+        self.session_ctx.incoming_credit_manager().record_hot_return();
+
+        // Wake the writer so it publishes a fresh CreditGrant snapshot.
+        // The coalescer carries no amounts — only the wake signal.
+        self.coalescer.signal_hot_return();
 
         // Publish control command (non-blocking)
         if let Err(e) = self.ctrl_tx.try_send(ctrl_cmd) {
@@ -255,7 +259,15 @@ mod tests {
     use bytes::Bytes;
     use crate::broker_core::l2::hot_buffer::HotBuffer;
     use crate::broker_core::l2::outcome_journal::shared_outcome_journal;
-    use crate::broker_core::l2::{CreditManager, CreditPool, HotBufferSender, SessionState, UnackedBuffer};
+    use crate::broker_core::l2::{
+        CreditManager,
+        CreditPool,
+        DeliveryFailureSink,
+        DropCooldownTracker,
+        HotBufferSender,
+        SessionState,
+        UnackedBuffer,
+    };
     use crate::broker_core::transport::create_control_channel;
     use crate::protocol::ServerLimits;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -270,6 +282,8 @@ mod tests {
         hot_tx: Arc<HotBufferSender>,
         credits: CreditManager,
         limits: ServerLimits,
+        outgoing_delivery_failure_sink: Arc<DeliveryFailureSink>,
+        outgoing_drop_cooldown: DropCooldownTracker,
     }
 
     impl MockSessionContext {
@@ -278,13 +292,17 @@ mod tests {
             // The stub never stages: the receiver half is dropped on purpose,
             // tests drive their own HotBuffer.
             let (hot_tx, _hot_rx) = HotBuffer::new(1);
+            let hot_credit = limits.hot_credit as usize;
+            let drop_cooldown_ms = limits.drop_cooldown_ms;
             Self {
                 l2_state: Arc::new(SessionState::new(1)),
-                unacked: Arc::new(UnackedBuffer::new(limits.hot_credit as usize)),
+                unacked: Arc::new(UnackedBuffer::new(hot_credit)),
                 pool: Arc::new(CreditPool::new(limits.hot_credit)),
                 hot_tx: Arc::new(hot_tx),
                 credits: CreditManager::new(&limits),
                 limits,
+                outgoing_delivery_failure_sink: Arc::new(DeliveryFailureSink::new(hot_credit.max(1))),
+                outgoing_drop_cooldown: DropCooldownTracker::new(drop_cooldown_ms),
             }
         }
     }
@@ -294,6 +312,8 @@ mod tests {
         fn l2_state(&self) -> &Arc<SessionState> { &self.l2_state }
         fn outgoing_unacked_buffer(&self) -> &Arc<UnackedBuffer> { &self.unacked }
         fn outgoing_credit_pool(&self) -> &Arc<CreditPool> { &self.pool }
+        fn outgoing_delivery_failure_sink(&self) -> &Arc<DeliveryFailureSink> { &self.outgoing_delivery_failure_sink }
+        fn outgoing_drop_cooldown(&self) -> &DropCooldownTracker { &self.outgoing_drop_cooldown }        
         fn incoming_hot_buffer_sender(&self) -> &Arc<HotBufferSender> { &self.hot_tx }
         fn incoming_credit_manager(&self) -> &CreditManager { &self.credits }
         fn limits(&self) -> &ServerLimits { &self.limits }

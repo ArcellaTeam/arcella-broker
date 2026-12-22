@@ -27,6 +27,8 @@ use std::time::Instant;
 use crate::broker_core::l2::{
     CreditManager, 
     CreditPool,
+    DeliveryFailureSink,
+    DropCooldownTracker,
     HotBufferSender,
     SessionState, 
     UnackedBuffer, 
@@ -69,8 +71,9 @@ pub struct SessionContextInner {
     /// (e.g., from the Ingress Bridge  on the server).
     pub outgoing_unacked_buffer: Arc<UnackedBuffer>,
 
-    /// Credit pool for outgoing frames (granted to us by the peer).
-    /// When the peer sends a CreditGrant, this pool is replenished.
+    /// Credit pool for outgoing frames.
+    /// Seeded with `hot_credit` at construction and replenished on Ack/Drop.
+    /// CreditGrant is a reconciliation snapshot and never fills it (§8.4.3).
     pub outgoing_credit_pool: Arc<CreditPool>,
 
     /// Hot buffer sender - owned by Frame reader task.
@@ -80,6 +83,16 @@ pub struct SessionContextInner {
     /// Credit manager for incoming frames (shadow counter).
     /// Used to detect protocol violations by the peer.
     pub incoming_credit_manager: CreditManager,
+
+    /// L3-owned sink for outgoing delivery failures (§9.6.2a).
+    ///
+    /// Invoked by the Frame reader strictly BEFORE the `UnackedBuffer` slot
+    /// is released. Bounded by `hot_credit`; L3 drains it via `try_recv`.
+    outgoing_delivery_failure_sink: Arc< DeliveryFailureSink>,
+
+    /// Per-address cooldown of the outgoing direction (§9.6.2c).
+    /// Started on a primary Drop, sized from `limits.drop_cooldown_ms`.
+    outgoing_drop_cooldown: DropCooldownTracker,
 
     /// Time of last activity in milliseconds (monotonic clock).
     /// Used to determine the session timeout.
@@ -115,6 +128,8 @@ impl SessionContextInner {
             outgoing_credit_pool: Arc::new(CreditPool::new(outgoing_credits)),
             incoming_hot_buffer_sender: hot_buffer_sender,
             incoming_credit_manager: CreditManager::new(&limits),
+            outgoing_delivery_failure_sink: Arc::new(DeliveryFailureSink::new(hot_credit.max(1))),
+            outgoing_drop_cooldown: DropCooldownTracker::new(limits.drop_cooldown_ms), 
             last_activity_ms: AtomicU64::new(Self::now_ms()),
         }
     }
@@ -123,6 +138,18 @@ impl SessionContextInner {
     pub fn incoming_hot_buffer_sender(&self) -> &Arc<HotBufferSender> {
         &self.incoming_hot_buffer_sender
     }    
+
+    /// L3-owned sink of outgoing delivery failures (§9.6.2a).
+    #[inline]
+    pub fn outgoing_delivery_failure_sink(&self) -> &Arc<DeliveryFailureSink> {
+        &self.outgoing_delivery_failure_sink
+    }
+
+    /// Per-address cooldown of the outgoing direction (§9.6.2c).
+    #[inline]
+    pub fn outgoing_drop_cooldown(&self) -> &DropCooldownTracker {
+        &self.outgoing_drop_cooldown
+    }
 
     /// Updates the last activity time.
     #[inline]
@@ -182,6 +209,16 @@ pub trait SessionContext {
     /// Credit pool for outgoing frames (granted by the peer).
     fn outgoing_credit_pool(&self) -> &Arc<CreditPool>;
     
+    /// L3-owned sink for outgoing delivery failures (§9.6.2a).
+    ///
+    /// The Frame reader notifies L3 through it strictly BEFORE releasing the
+    /// `UnackedBuffer` slot; draining is L3's responsibility.
+    fn outgoing_delivery_failure_sink(&self) -> &Arc<DeliveryFailureSink>;
+
+    /// Per-address cooldown of the outgoing direction (§9.6.2c).
+    /// Started on a primary Drop, sized from `limits.drop_cooldown_ms`.
+    fn outgoing_drop_cooldown(&self) -> &DropCooldownTracker;
+
     /// Returns the HotBuffer sender for Frame reader task.
     fn incoming_hot_buffer_sender(&self) -> &Arc<HotBufferSender>;
 

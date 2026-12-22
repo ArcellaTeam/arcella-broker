@@ -9,12 +9,13 @@
 
 use bytes::{BufMut, BytesMut};
 use crc32fast::Hasher;
+//use xxhash_rust::xxh64::xxh64;
 use thiserror::Error;
 use tokio_util::codec::{Decoder, Encoder};
 
 use super::{
     Frame,
-    CRC_SIZE,
+    CHECKSUM_SIZE,
     FRAME_HEADER_SIZE, 
     FRAME_MAX_PAYLOAD_LENGTH, 
     FRAME_OVERHEAD,
@@ -40,7 +41,7 @@ pub enum FrameCodecError {
 /// Although states are not stored explicitly in the struct, the logic of `Decoder::decode`
 /// implements three FSM states:
 /// 1. **Waiting for header** — if `src.len() < FRAME_HEADER_SIZE`, return None.
-/// 2. **Waiting for payload** + CRC — if `src.len() < FRAME_HEADER_SIZE + length + CRC_SIZE`,
+/// 2. **Waiting for payload** + CRC — if `src.len() < FRAME_HEADER_SIZE + length + CHECKSUM_SIZE`,
 /// return `None` (with a preliminary `reserve` for efficiency).
 /// 3. **Extracting the frame** — when there is enough data, verify the CRC and return Frame.
 ///
@@ -87,6 +88,7 @@ impl FrameCodec {
         let mut hasher = Hasher::new();
         hasher.update(data);
         hasher.finalize()
+        //xxh64(data, 0) as u32
     }
 }
 
@@ -114,7 +116,7 @@ impl Decoder for FrameCodec {
     /// 1. **Waiting for header** (4 bytes): If `src.len() < FRAME_HEADER_SIZE`,
     ///    returns `Ok(None)` and waits for more data.
     ///
-    /// 2. **Waiting for payload + CRC**: If `src.len() < FRAME_HEADER_SIZE + length + CRC_SIZE`,
+    /// 2. **Waiting for payload + CRC**: If `src.len() < FRAME_HEADER_SIZE + length + CHECKSUM_SIZE`,
     ///    returns `Ok(None)` after calling `src.reserve()` to pre-allocate memory
     ///    and minimize reallocations during fragmentation.
     ///
@@ -182,7 +184,7 @@ impl Decoder for FrameCodec {
             return Err(FrameCodecError::PayloadTooLarge(length));
         }
 
-        let total_frame_size = FRAME_HEADER_SIZE + length as usize + CRC_SIZE;
+        let total_frame_size = FRAME_HEADER_SIZE + length as usize + CHECKSUM_SIZE;
 
         // State 2: Waiting for payload + CRC
         if src.len() < total_frame_size {

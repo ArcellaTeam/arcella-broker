@@ -66,7 +66,6 @@ impl CreditPool {
     /// Replenishes one credit after sending an Ack / freeing a slot.
     ///
     /// The counter does not exceed `limit` (protection against duplicate Acks).
-    #[inline]
     pub fn replenish(&self) {
         let limit = self.limit();
         let mut current = self.available.load(Ordering::Acquire);
@@ -85,6 +84,42 @@ impl CreditPool {
             }
         }
     }
+
+    /// Replenishes `count` credits atomically, capped at `limit`.
+    ///
+    /// Used after a cumulative Ack frees multiple slots in `UnackedBuffer`.
+    /// A `count` of 0 is a no-op (defensive against zero-removed cumulative Acks).
+    ///
+    /// The counter never exceeds `limit` — protection against duplicate
+    /// cumulative Acks or double-counting bugs.
+    ///
+    /// # Thread Safety
+    ///
+    /// Lock-free (CAS loop on `AtomicU32`).
+    pub fn replenish_multiple(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let limit = self.limit();
+        let mut current = self.available.load(Ordering::Acquire);
+        loop {
+            // Saturating addition to avoid overflow, then cap at limit.
+            let target = current.saturating_add(count).min(limit);
+            if target == current {
+                // Already at limit (or count == 0, handled above).
+                return;
+            }
+            match self.available.compare_exchange_weak(
+                current,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }    
 
     /// Current number of available credits (for metrics and diagnostics).
     #[inline]
@@ -177,4 +212,72 @@ mod tests {
         assert_eq!(total, 1000);
         assert_eq!(pool.available(), 0);
     }
+
+    #[test]
+    fn test_replenish_multiple_basic() {
+        let pool = CreditPool::new(10);
+        for _ in 0..7 {
+            assert!(pool.consume());
+        }
+        assert_eq!(pool.available(), 3);
+
+        pool.replenish_multiple(5);
+        assert_eq!(pool.available(), 8);
+    }
+
+    #[test]
+    fn test_replenish_multiple_capped_at_limit() {
+        let pool = CreditPool::new(10);
+        for _ in 0..8 {
+            assert!(pool.consume());
+        }
+        assert_eq!(pool.available(), 2);
+
+        pool.replenish_multiple(100); // should cap at limit (10)
+        assert_eq!(pool.available(), 10);
+    }
+
+    #[test]
+    fn test_replenish_multiple_zero_is_noop() {
+        let pool = CreditPool::new(5);
+        assert!(pool.consume());
+        assert_eq!(pool.available(), 4);
+
+        pool.replenish_multiple(0);
+        assert_eq!(pool.available(), 4);
+    }
+
+    #[test]
+    fn test_replenish_multiple_at_limit_is_noop() {
+        let pool = CreditPool::new(5);
+        assert_eq!(pool.available(), 5);
+
+        pool.replenish_multiple(10);
+        assert_eq!(pool.available(), 5);
+    }
+
+    #[test]
+    fn test_replenish_multiple_concurrent_exact() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let pool = Arc::new(CreditPool::new(1000));
+        // Consume everything
+        for _ in 0..1000 {
+            assert!(pool.consume());
+        }
+        assert_eq!(pool.available(), 0);
+
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let p = Arc::clone(&pool);
+                thread::spawn(move || p.replenish_multiple(100))
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(pool.available(), 1000); // exactly limit, not more
+    }    
 }

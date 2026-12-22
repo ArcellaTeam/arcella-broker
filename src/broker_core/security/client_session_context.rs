@@ -10,7 +10,15 @@
 use std::sync::Arc;
 
 use super::{SessionContext, SessionContextInner};
-use crate::broker_core::l2::{SessionState, UnackedBuffer, CreditManager, CreditPool, HotBufferSender};
+use crate::broker_core::l2::{
+    CreditManager, 
+    CreditPool, 
+    DeliveryFailureSink,
+    DropCooldownTracker,
+    HotBufferSender,
+    SessionState, 
+    UnackedBuffer, 
+};
 use crate::protocol::ServerLimits;
 
 /// Client-side session context.
@@ -103,6 +111,16 @@ impl SessionContext for ClientSessionContext {
     #[inline]
     fn outgoing_credit_pool(&self) -> &Arc<CreditPool> {
         &self.inner.outgoing_credit_pool
+    }
+    
+    #[inline]
+    fn outgoing_delivery_failure_sink(&self) -> &Arc<DeliveryFailureSink> {
+        self.inner.outgoing_delivery_failure_sink()
+    }
+
+    #[inline]
+    fn outgoing_drop_cooldown(&self) -> &DropCooldownTracker {
+        self.inner.outgoing_drop_cooldown()
     }
 
     #[inline]

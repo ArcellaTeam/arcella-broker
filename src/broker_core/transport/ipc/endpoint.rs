@@ -72,7 +72,7 @@
 //! ```text
 //! EndpointStateAccess          — Read-only access to session state (shared by all three)
 //!    │
-//!    ├─► EndpointStateExt      — Convenience methods: acknowledge(), in_flight_count()
+//!    ├─► EndpointStateExt      — Convenience methods: acknowledge(), resolve_drop(), in_flight_count()
 //!    │
 //!    └─► EndpointWriter        — Adds mutable sender access + payload ceiling
 //!            │
@@ -129,7 +129,10 @@ use crate::protocol::{
 use super::control::PongEcho;
 use super::transport::{IPCFramedStream, IPCFrameReader, IPCFrameWriter};
 use super::super::TransportError;
-use super::super::super::l2::{CreditPool, UnackedBuffer, UnackedBufferError, SessionState};
+use super::super::super::l2::{
+    CreditPool, UnackedBuffer, UnackedBufferError, SessionState,
+    DeliveryFailureSink, DropCooldownTracker, DropReason,
+};
 use super::super::super::security::SessionContext;
 
 // ============================================================================
@@ -367,6 +370,9 @@ pub trait EndpointStateAccess {
 ///
 /// - **`acknowledge(sequence)`** — processes an incoming Ack: removes the frame
 ///   from `UnackedBuffer` and replenishes one outgoing credit.
+/// - **`resolve_drop(sequence, reason, sink, cooldown)`** — processes an incoming
+///   Drop per §9.6.2: notifies L3 **before** releasing the slot, then frees the
+///   window and starts the address cooldown.
 /// - **`get_frames_for_retransmission()`** — returns all frames still awaiting
 ///   acknowledgment (used by the retransmission timer / Resume replay).
 /// - **`in_flight_count()`** — returns the number of frames currently in flight.
@@ -395,6 +401,44 @@ pub trait EndpointStateExt: EndpointStateAccess {
             self.outgoing_credit_pool().replenish();
         }
         result
+    }
+
+    /// Processes an incoming Drop for the given sequence number (L2 §9.6.2).
+    ///
+    /// # Normative ordering
+    ///
+    /// 1. **Non-destructive lookup.** Absent => duplicate/unknown sequence: no-op.
+    /// 2. **Notify L3** via the synchronous, infallible `sink` — strictly BEFORE
+    ///    the slot is released. L3 owns the buffering of failures (§13.5.2).
+    /// 3. **Remove the slot** and replenish one outgoing credit (window freed).
+    /// 4. **Start `drop_cooldown`** for the destination address.
+    ///
+    /// Releasing the slot without notifying L3 is forbidden (§9.6.2).
+    ///
+    /// # Concurrency
+    ///
+    /// Safe because the reader task is the sole outcome handler of its direction:
+    /// no concurrent remover can race the lookup-then-remove pair. The writer only
+    /// ever appends new slots.
+    ///
+    /// # Returns
+    ///
+    /// `true` if this was the primary Drop (slot present and released), `false`
+    /// for a duplicate/unknown sequence (idempotent no-op).
+    fn resolve_drop(
+        &self,
+        sequence: u64,
+        reason: DropReason,
+        sink: &DeliveryFailureSink,
+        cooldown: &DropCooldownTracker,
+    ) -> bool {
+        sink.resolve_drop(
+            sequence,
+            reason,
+            self.unacked_buffer(),
+            self.outgoing_credit_pool(),
+            cooldown,
+        )
     }
 
     /// Returns all frames currently awaiting acknowledgment, ordered by sequence.
@@ -678,7 +722,7 @@ pub trait EndpointWriterExt: EndpointWriter {
             }
 
             // 2. Pre-flight payload validation (address length, message count, size).
-            let mut payload = DataPayload::new(0, address, messages);
+            let mut payload = DataPayload::new(0, address.clone(), messages);
             let encoded_len = payload
                 .validate()
                 .map_err(|e| TransportError::Protocol(PayloadError::from(e).into()))?;
@@ -715,7 +759,7 @@ pub trait EndpointWriterExt: EndpointWriter {
             // 7. Reserve the retransmission slot. A rejection here means an internal
             //    invariant is violated. It MUST be reported as fatal, never as
             //    retryable backpressure: the number is already burned.
-            if let Err(e) = self.unacked_buffer().push(seq, frame.clone()) {
+            if let Err(e) = self.unacked_buffer().push(seq, frame.clone(), address) {
                 self.outgoing_credit_pool().replenish(); // resource hygiene only
                 debug_assert!(
                     !matches!(e, UnackedBufferError::SequenceTooOld { .. }),
@@ -792,6 +836,33 @@ pub trait EndpointWriterExt: EndpointWriter {
             Ok(())
         }
     }
+
+    /// Retransmits a previously-sent Data frame (L2 §13.6).
+    ///
+    /// Unlike `send_data`, this does NOT assign a new sequence number,
+    /// does NOT consume a credit, and does NOT reserve an UnackedBuffer slot.
+    /// The frame MUST already be in UnackedBuffer from the original send.
+    ///
+    /// This is the only legitimate path that sends a sequence-consuming
+    /// frame type outside `send_data`: retransmissions carry their original
+    /// seq and are processed as duplicates by the receiver (§13.4).
+    async fn retransmit_data(
+        &mut self,
+        frame: Frame,
+    ) -> Result<(), TransportError>
+    where
+        Self: EndpointWriter,
+    {
+        if self.session().is_broken() {
+            return Err(broken_error());
+        }
+        // No sequence assignment, no credit check, no UnackedBuffer push.
+        // Fatal latch on I/O error — partial frame on wire is unrecoverable.
+        match self.sender().send_frame(frame).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(latch_broken(self.session(), e)),
+        }
+    }    
 }
 
 // Blanket implementation: any EndpointWriter gets the high-level send methods.
@@ -1287,7 +1358,7 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let socket_path = temp_dir.path().join("test.endpoint.sock");
         let socket_path_clone = socket_path.clone();
-														
+
         let limits = ServerLimits {
             hot_credit: 10,
             cold_credit: 5,

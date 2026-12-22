@@ -20,11 +20,17 @@ use crate::broker_core::security::{
 
 mod listener;
 mod connection_handler;
+mod handshake;
+mod reader;
 mod subscription_bridge;
+mod writer;
 
 pub use listener::run_listener;
 pub use connection_handler::handle_connection;
+pub use handshake::perform_handshake;
+pub use reader::reader_loop;
 pub use subscription_bridge::SubscriptionBridge;
+pub use writer::writer_actor;
 
 #[cfg(test)]
 mod integration_test;

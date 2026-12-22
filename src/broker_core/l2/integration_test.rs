@@ -15,8 +15,9 @@ mod integration_tests {
     use super::super::{SessionState, UnackedBuffer};
 
     use crate::protocol::{
-        {Frame, create_ack_frame},
-        payloads::{DataPayload, ParsedDataPayload},
+        Frame, 
+        create_ack_frame,
+        payloads::{AcknowledgePayload, DataPayload, ParsedDataPayload},
         test_utils::dummy_in_only_message,
     };
 
@@ -42,12 +43,13 @@ mod integration_tests {
         let total_frames = 1000;
 
         for i in 0..total_frames {
+            let address_byte = Bytes::from(address);
             let seq = session.assign_sequence().unwrap().commit();            
             let payload_str = format!("payload_{}", i);
             let payload_bytes = Bytes::from(payload_str);
-            let frame = create_data_frame(seq, Bytes::from(address), payload_bytes);
+            let frame = create_data_frame(seq, address_byte.clone(), payload_bytes);
             
-            unacked_buffer.push(seq, frame).unwrap();
+            unacked_buffer.push(seq, frame, address_byte).unwrap();
         }
 
         assert_eq!(unacked_buffer.len(), total_frames);
@@ -66,8 +68,14 @@ mod integration_tests {
             let ack_frame = create_ack_frame(parsed.session_sequence);
             
             let ack_seq = {
-                let mut buf = ack_frame.payload.as_ref();
-                buf.get_u64_le()
+                let mut buf = ack_frame.payload.clone();
+                let ack = AcknowledgePayload::decode(&mut buf)
+                    .expect("Failed to decode Acknowledge payload");
+                match ack {
+                    AcknowledgePayload::Single { sequence } => sequence,
+                    AcknowledgePayload::Cumulative { cumulative_sequence } => cumulative_sequence,
+                    _ => panic!("Unexpected ack mode in test"),
+                }
             };
             
             assert!(unacked_buffer.acknowledge(ack_seq));
