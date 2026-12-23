@@ -40,7 +40,7 @@ mod reply_dispatcher;
 use crate::{
     broker::Broker,
     error::BrokerError,
-    config::{ClientConfig, SubscriberConfig},
+    config::ClientConfig,
     protocol::Message,
     broker_core::{
         registry::{
@@ -48,68 +48,24 @@ use crate::{
             AttachError,
             Attachment,
             RegistryError, 
-            RegisterResult,
-            RoutingPolicy,
             RouteTarget,
             SubscriptionSlot,
         },
         transport::{
-            EgressTx,
-            InMemoryTransport, 
+            InMemoryEndpoint,
+            InMemoryTransport,
+            ResolvedEndpoint, 
             TransportError, 
             TransportResult,
         },
         subscription::{Subscriber, SubscriptionHandle},
-        security::ClientSessionContext,
     },
 };
+#[cfg(all(feature = "ipc", unix))]
+use crate::broker_core::transport::RemoteHandle;
 
 use publisher::Publisher;
 use reply_dispatcher::ReplyDispatcher;
-
-/// Handle for sending messages to a remote broker via IPC.
-///
-/// Encapsulates the egress command queue and the authenticated session context.
-/// The client owns only the boundary for enqueuing commands; the actual
-/// serialization and socket write are performed by the writer actor owned
-/// by the reader/writer tasks.
-///
-/// # Lifecycle
-/// Created during IPC handshake and stored in `BrokerClient.remote`.
-/// Cloned into `UnifiedPublisher` instances for hybrid routing.
-/// Dropped when the client disconnects or the session is terminated.
-#[derive(Debug, Clone)]
-pub struct RemoteHandle {
-    /// Sender half of the bounded egress channel.
-    /// Used to enqueue Data frames for the writer actor.
-    pub(crate) egress_tx: EgressTx,
-
-    /// Authenticated session context shared with the reader/writer tasks.
-    /// Provides access to L2 state, credits, and session metadata.
-    pub(crate) session_ctx: Arc<ClientSessionContext>,
-}
-
-impl RemoteHandle {
-    /// Creates a new remote handle.
-    pub fn new(egress_tx: EgressTx, session_ctx: Arc<ClientSessionContext>) -> Self {
-        Self {
-            egress_tx,
-            session_ctx,
-        }
-    }
-
-    /// Returns a reference to the session context.
-    #[inline]
-    pub fn session_ctx(&self) -> &Arc<ClientSessionContext> {
-        &self.session_ctx
-    }
-
-    /// Checks if the underlying egress channel is still open.
-    #[inline]
-    pub fn is_active(&self) -> bool {
-        !self.egress_tx.is_closed()
-    }
-}
 
 /// RAII guard for a client consumer binding.
 ///
@@ -183,14 +139,14 @@ pub struct BrokerClient {
 
     /// Transport layer for intra-process delivery.
     pub(crate) local: Arc<InMemoryTransport>,
-    
+
     /// Handle for hybrid routing: when present, messages for non-local addresses
     /// are forwarded to the remote broker via this handle.
     /// None means the client operates in pure in-memory mode.
     /// Populated during IPC connection establishment (Stage 7+).
-    pub(crate) remote: Option<RemoteHandle>,
-
-
+    #[cfg(all(feature = "ipc", unix))]
+    pub(crate) remote: Option<RemoteHandle>,    
+    
     /// The unique logical address of this client within the broker's namespace
     /// (for example, "arcella:core:http-handler").
     client_address: String,
@@ -256,6 +212,7 @@ impl BrokerClient {
         Ok(Self { 
             broker, 
             local,
+            #[cfg(all(feature = "ipc", unix))]
             remote: None,
             client_address,
             _reply_handle: reply_handle,
@@ -268,6 +225,38 @@ impl BrokerClient {
     pub fn client_address(&self) -> &str {
         &self.client_address
     }
+
+    /// Resolves an address to a transport endpoint using hybrid routing.
+    ///
+    /// # Algorithm
+    /// 1. Check `LocalRegistry` for an exact or wildcard match (in-memory delivery).
+    /// 2. If no local route exists and `remote` handle is present, fall back to IPC.
+    /// 3. If neither is available, return `RecipientNotFound`.
+    ///
+    /// This method is the single point of routing decision for both the cold path
+    /// (`send`/`request`) and the hot path (`UnifiedPublisher` cache population).
+    ///
+    /// # Feature gating
+    /// Without the "ipc" feature, step 2 is skipped entirely: the client
+    /// operates in pure in-memory mode and `remote` is always `None`.
+    pub fn route(&self, address: &str) -> TransportResult<ResolvedEndpoint> {
+        // 1. Local-first: check the in-memory registry
+        if let Some(target) = self.broker.registry.lookup(address) {
+            let ep = InMemoryEndpoint::new(target);
+            return Ok(ResolvedEndpoint::new_local(ep));
+        }
+
+        // 2. Remote fallback: forward to the connected broker via IPC
+        #[cfg(all(feature = "ipc", unix))]
+        if let Some(ref remote) = self.remote {
+            if remote.is_active() {
+                return Ok(ResolvedEndpoint::new_remote(remote.clone()));
+            }
+        }
+
+        // 3. No route found
+        Err(TransportError::RecipientNotFound(address.to_string()))
+    }    
 
     /// Creates a subscription to messages at the specified logical address.
     ///

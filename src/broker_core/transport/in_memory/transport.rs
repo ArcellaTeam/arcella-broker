@@ -85,7 +85,7 @@ impl InMemoryTransport {
             match self.registry.lookup(address) {
                 Some(channel) => {
                     // Create a type-erased endpoint
-                    Ok(ResolvedEndpoint::new(InMemoryEndpoint::new(channel)))
+                    Ok(ResolvedEndpoint::new_local(InMemoryEndpoint::new(channel)))
                 }
                 None => Err(TransportError::RecipientNotFound(address.to_string())),
             }
