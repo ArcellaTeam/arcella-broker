@@ -156,7 +156,7 @@ impl ChannelLoad {
 /// It is a lightweight, cloneable wrapper over `tokio::sync::mpsc::Sender`.
 /// Cloning the sender does not create new queues; all clones share the same
 /// receiver queue, enabling parallel sends to a single logical recipient.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Sender<T> {
     inner: mpsc::Sender<T>,
 }

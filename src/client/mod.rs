@@ -54,16 +54,62 @@ use crate::{
             SubscriptionSlot,
         },
         transport::{
+            EgressTx,
             InMemoryTransport, 
             TransportError, 
             TransportResult,
         },
-        subscription::{Subscriber, SubscriptionHandle}
+        subscription::{Subscriber, SubscriptionHandle},
+        security::ClientSessionContext,
     },
 };
 
 use publisher::Publisher;
 use reply_dispatcher::ReplyDispatcher;
+
+/// Handle for sending messages to a remote broker via IPC.
+///
+/// Encapsulates the egress command queue and the authenticated session context.
+/// The client owns only the boundary for enqueuing commands; the actual
+/// serialization and socket write are performed by the writer actor owned
+/// by the reader/writer tasks.
+///
+/// # Lifecycle
+/// Created during IPC handshake and stored in `BrokerClient.remote`.
+/// Cloned into `UnifiedPublisher` instances for hybrid routing.
+/// Dropped when the client disconnects or the session is terminated.
+#[derive(Debug, Clone)]
+pub struct RemoteHandle {
+    /// Sender half of the bounded egress channel.
+    /// Used to enqueue Data frames for the writer actor.
+    pub(crate) egress_tx: EgressTx,
+
+    /// Authenticated session context shared with the reader/writer tasks.
+    /// Provides access to L2 state, credits, and session metadata.
+    pub(crate) session_ctx: Arc<ClientSessionContext>,
+}
+
+impl RemoteHandle {
+    /// Creates a new remote handle.
+    pub fn new(egress_tx: EgressTx, session_ctx: Arc<ClientSessionContext>) -> Self {
+        Self {
+            egress_tx,
+            session_ctx,
+        }
+    }
+
+    /// Returns a reference to the session context.
+    #[inline]
+    pub fn session_ctx(&self) -> &Arc<ClientSessionContext> {
+        &self.session_ctx
+    }
+
+    /// Checks if the underlying egress channel is still open.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        !self.egress_tx.is_closed()
+    }
+}
 
 /// RAII guard for a client consumer binding.
 ///
@@ -137,6 +183,13 @@ pub struct BrokerClient {
 
     /// Transport layer for intra-process delivery.
     pub(crate) local: Arc<InMemoryTransport>,
+    
+    /// Handle for hybrid routing: when present, messages for non-local addresses
+    /// are forwarded to the remote broker via this handle.
+    /// None means the client operates in pure in-memory mode.
+    /// Populated during IPC connection establishment (Stage 7+).
+    pub(crate) remote: Option<RemoteHandle>,
+
 
     /// The unique logical address of this client within the broker's namespace
     /// (for example, "arcella:core:http-handler").
@@ -203,6 +256,7 @@ impl BrokerClient {
         Ok(Self { 
             broker, 
             local,
+            remote: None,
             client_address,
             _reply_handle: reply_handle,
             reply_dispatcher,

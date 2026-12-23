@@ -41,7 +41,7 @@ pub enum EgressCommand {
 // EgressTx / EgressRx
 // ============================================================================
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct EgressTx {
     inner: Sender<EgressCommand>,
     cancel_token: CancellationToken,
