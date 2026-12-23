@@ -7,19 +7,8 @@
 // This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use bytes::Bytes;
-use tokio::task::JoinSet;
-use tokio::time::sleep;
+use std::sync::OnceLock;
 use tracing_subscriber::{fmt, EnvFilter};
-
-use arcella_broker::{
-    broker::Broker,
-    config::{ClientConfig, SubscriberConfig},
-    protocol::{Message, TransferMode},
-    broker_core::registry::{AddressSpec, RoutingPolicy},
-};
 
 // ============================================================================
 // Test Configuration
@@ -40,164 +29,192 @@ const MESSAGES_PER_SENDER: usize = 1_000_000;
 
 const TOTAL_MESSAGES: usize = NUM_SENDERS * MESSAGES_PER_SENDER;
 
-pub fn init_tracing() {
-    // Attempt to read the logging level from RUST_LOG,
-    // if not set, default to "info"
-    #[cfg(debug_assertions)]
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warn"));
-    #[cfg(not(debug_assertions))]
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("error"));
+static TRACING_INIT: OnceLock<()> = OnceLock::new();
 
-    fmt()
-        .with_env_filter(env_filter)
-        .with_thread_ids(true)       // Useful for multithreaded tests (shows thread ID)
-        .with_target(true)           // Optional: hides the long module path for brevity
-        .with_level(true)            // Shows the level (DEBUG, TRACE, INFO)
-        .init();
+pub fn init_tracing() {
+    TRACING_INIT.get_or_init(|| {
+        // Attempt to read the logging level from RUST_LOG,
+        // if not set, default to "info"
+        #[cfg(debug_assertions)]
+        let env_filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("warn"));
+        #[cfg(not(debug_assertions))]
+        let env_filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("error"));
+
+        fmt()
+            .with_env_filter(env_filter)
+            .with_thread_ids(true)       // Useful for multithreaded tests (shows thread ID)
+            .with_target(true)           // Optional: hides the long module path for brevity
+            .with_level(true)            // Shows the level (DEBUG, TRACE, INFO)
+            .init();
+    });
 }
 
-/// High-throughput load test for the in-memory broker routing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_high_throughput_in_memory_routing() {
+mod l3_channel {
+    use super::{
+        init_tracing,
+        MESSAGES_PER_SENDER,
+        NUM_RECEIVERS,
+        NUM_SENDERS,
+        TOTAL_MESSAGES,
+    };
 
-    init_tracing();
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use bytes::Bytes;
+    use tokio::task::JoinSet;
+    use tokio::time::sleep;
 
-    // 1. Initialize config, broker and client
-    let broker = Arc::new(Broker::default());
-    let client_config = ClientConfig::default();
-    let recv_client = broker.create_client(client_config.clone(), "load:test".into()).unwrap();
+    use arcella_broker::{
+        broker::Broker,
+        config::ClientConfig,
+        protocol::{Message, TransferMode},
+        broker_core::registry::AddressSpec,
+    };
 
-    let mut receiver_addresses = Vec::with_capacity(NUM_RECEIVERS);
-    let mut message_templates = Vec::with_capacity(NUM_RECEIVERS);    
+    /// High-throughput load test for the in-memory broker routing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_high_throughput_in_memory_routing() {
+
+        init_tracing();
+
+        // 1. Initialize config, broker and client
+        let broker = Arc::new(Broker::default());
+        let client_config = ClientConfig::default();
+        let recv_client = broker.create_client(client_config.clone(), "load:test".into()).unwrap();
+
+        let mut receiver_addresses = Vec::with_capacity(NUM_RECEIVERS);
+        let mut message_templates = Vec::with_capacity(NUM_RECEIVERS);    
+            
+        for i in 0..NUM_RECEIVERS {
+            let addr_str = format!("arcella:{}:receiver", i);
+            let addr_bytes = Bytes::from(addr_str.clone());
+
+            receiver_addresses.push(addr_str.clone());
+
+            broker.create_address(addr_str, AddressSpec::exclusive(4096))
+                .expect("Failed to create address via Control Plane");
+
+            let msg = Message::new(
+                TransferMode::InOnly,
+                [0u8; 32], // session_token
+                [0u8; 16], // message_id (will be mutated per message)
+                [0u8; 4],  // sub_message_id
+                0,         // priority
+                64,        // ttl
+                Bytes::from_static(b"perf:test"),
+                addr_bytes,
+                Bytes::new(),
+                Bytes::from_static(b"performance test payload data"),
+            ).expect("Message creation should not fail");
+
+            message_templates.push(msg);
+        }
+
+        let mut receiver_task_handles = JoinSet::new();
+        let mut subscriber_handles = Vec::new();
+
+        for i in 0..NUM_RECEIVERS {
+
+            let addr = receiver_addresses[i].clone(); 
+
+            let (mut subscriber, handle) = recv_client
+                .subscribe(addr.clone())
+                .expect("Failed to subscribe");
+            subscriber_handles.push(handle);
+
+            // Spawn a dedicated task for each receiver to consume messages
+            receiver_task_handles.spawn(async move {
+                tracing::trace!("Test receiver: start task on {}", addr.clone());
+
+                let mut count = 0;
+                // The loop will terminate when the channel is closed (all senders dropped)
+                while let Ok(_msg) = subscriber.recv().await {
+                    count += 1;
+                }
+                tracing::trace!("Test receiver: stop task on {}", addr.clone());
+                count
+            });
+        }
+
+        // 5. Main Load Test: Spawn Sender tasks and measure dispatch time
+        let start_time = Instant::now();
+        let mut sender_task_handles = JoinSet::new();
         
-    for i in 0..NUM_RECEIVERS {
-        let addr_str = format!("arcella:{}:receiver", i);
-        let addr_bytes = Bytes::from(addr_str.clone());
+        for sender_id in 0..NUM_SENDERS {
+            let target_idx = (sender_id + 50) % NUM_RECEIVERS;
+            let addr_str = format!("arcella:{}:receiver", target_idx);
 
-        receiver_addresses.push(addr_str.clone());
+            let broker = Arc::clone(&broker);
+            let client_config = client_config.clone();
+            let base_msg = message_templates[target_idx].clone();        
 
-        broker.create_address(addr_str, AddressSpec::exclusive(4096))
-            .expect("Failed to create address via Control Plane");
+            sender_task_handles.spawn(async move {
+                let sender_addr = format!("arcella:{}:sender", sender_id);
+                tracing::trace!("Test sender: start task on {}", sender_addr);
+                let client = broker.create_client(client_config.clone(), sender_addr.clone()).unwrap();
 
-        let msg = Message::new(
-            TransferMode::InOnly,
-            [0u8; 32], // session_token
-            [0u8; 16], // message_id (will be mutated per message)
-            [0u8; 4],  // sub_message_id
-            0,         // priority
-            64,        // ttl
-            Bytes::from_static(b"perf:test"),
-            addr_bytes,
-            Bytes::new(),
-            Bytes::from_static(b"performance test payload data"),
-        ).expect("Message creation should not fail");
+                // The Publisher is created ONCE per task, which activates and tests its internal cache
+                let publisher = client.publisher(addr_str.clone());
+                    
+                for seq in 0..MESSAGES_PER_SENDER {
 
-        message_templates.push(msg);
+                    let mut msg = base_msg.clone();
+                    msg.header.message_id[0] = (sender_id % 256) as u8;
+                    msg.header.message_id[1] = ((seq >> 16) & 0xFF) as u8;
+                    msg.header.message_id[2] = ((seq >> 8) & 0xFF) as u8;
+                    msg.header.message_id[3] = (seq & 0xFF) as u8;
+                    
+                    publisher.send(msg).await.expect("Send should succeed");
+                }
+                tracing::trace!("Test sender: stop task on {}", sender_addr);
+            });
+        }
+
+        // 6. Wait for all senders to finish dispatching
+        tracing::trace!("Wait for sender's tasks");
+        while let Some(res) = sender_task_handles.join_next().await {
+            res.expect("Sender task panicked");
+        }
+        let dispatch_duration = start_time.elapsed();
+
+        sleep(Duration::from_millis(5)).await;
+
+        // 7. Unbind receivers to close their channels and signal them to terminate
+        tracing::trace!("Unbind receiver");
+        drop(subscriber_handles);
+        drop(recv_client);
+
+        // 8. Wait for all receivers to finish processing and sum up received messages
+        tracing::trace!("Wait for receiver's tasks");
+        let mut total_received = 0;
+        while let Some(res) = receiver_task_handles.join_next().await {
+            total_received += res.expect("Receiver task panicked");
+        }
+        let total_duration = start_time.elapsed();
+
+        // 9. Assertions and Performance Metrics
+        assert_eq!(
+            total_received, TOTAL_MESSAGES,
+            "All messages must be delivered without loss"
+        );
+        
+        let throughput = (TOTAL_MESSAGES as f64) / total_duration.as_secs_f64();
+        
+        println!("\n==================================================");
+        println!("       Arcella Broker Load Test Results           ");
+        println!("==================================================");
+        println!("Total Messages:      {}", TOTAL_MESSAGES);
+        println!("Senders (Tasks):     {}", NUM_SENDERS);
+        println!("Receivers (Tasks):   {}", NUM_RECEIVERS);
+        println!("--------------------------------------------------");
+        println!("Time to dispatch:    {:?}", dispatch_duration);
+        println!("Total delivery time: {:?}", total_duration);
+        println!("Throughput:          {:.0} msg/sec", throughput);
+        println!("==================================================\n");
     }
 
-    let mut receiver_task_handles = JoinSet::new();
-    let mut subscriber_handles = Vec::new();
-
-    for i in 0..NUM_RECEIVERS {
-
-        let addr = receiver_addresses[i].clone(); 
-
-        let (mut subscriber, handle) = recv_client
-            .subscribe(addr.clone())
-            .expect("Failed to subscribe");
-        subscriber_handles.push(handle);
-
-        // Spawn a dedicated task for each receiver to consume messages
-        receiver_task_handles.spawn(async move {
-            tracing::trace!("Test receiver: start task on {}", addr.clone());
-
-            let mut count = 0;
-            // The loop will terminate when the channel is closed (all senders dropped)
-            while let Ok(_msg) = subscriber.recv().await {
-                count += 1;
-            }
-            tracing::trace!("Test receiver: stop task on {}", addr.clone());
-            count
-        });
-    }
-
-    // 5. Main Load Test: Spawn Sender tasks and measure dispatch time
-    let start_time = Instant::now();
-    let mut sender_task_handles = JoinSet::new();
-    
-    for sender_id in 0..NUM_SENDERS {
-        let target_idx = (sender_id + 50) % NUM_RECEIVERS;
-        let addr_str = format!("arcella:{}:receiver", target_idx);
-
-        let broker = Arc::clone(&broker);
-        let client_config = client_config.clone();
-        let base_msg = message_templates[target_idx].clone();        
-
-        sender_task_handles.spawn(async move {
-            let sender_addr = format!("arcella:{}:sender", sender_id);
-            tracing::trace!("Test sender: start task on {}", sender_addr);
-            let client = broker.create_client(client_config.clone(), sender_addr.clone()).unwrap();
-
-            // The Publisher is created ONCE per task, which activates and tests its internal cache
-            let publisher = client.publisher(addr_str.clone());
-                
-            for seq in 0..MESSAGES_PER_SENDER {
-
-                let mut msg = base_msg.clone();
-                msg.header.message_id[0] = (sender_id % 256) as u8;
-                msg.header.message_id[1] = ((seq >> 16) & 0xFF) as u8;
-                msg.header.message_id[2] = ((seq >> 8) & 0xFF) as u8;
-                msg.header.message_id[3] = (seq & 0xFF) as u8;
-                
-                publisher.send(msg).await.expect("Send should succeed");
-            }
-            tracing::trace!("Test sender: stop task on {}", sender_addr);
-        });
-    }
-
-    // 6. Wait for all senders to finish dispatching
-    tracing::trace!("Wait for sender's tasks");
-    while let Some(res) = sender_task_handles.join_next().await {
-        res.expect("Sender task panicked");
-    }
-    let dispatch_duration = start_time.elapsed();
-
-    sleep(Duration::from_millis(5)).await;
-
-    // 7. Unbind receivers to close their channels and signal them to terminate
-    tracing::trace!("Unbind receiver");
-    drop(subscriber_handles);
-    drop(recv_client);
-
-    // 8. Wait for all receivers to finish processing and sum up received messages
-    tracing::trace!("Wait for receiver's tasks");
-    let mut total_received = 0;
-    while let Some(res) = receiver_task_handles.join_next().await {
-        total_received += res.expect("Receiver task panicked");
-    }
-    let total_duration = start_time.elapsed();
-
-    // 9. Assertions and Performance Metrics
-    assert_eq!(
-        total_received, TOTAL_MESSAGES,
-        "All messages must be delivered without loss"
-    );
-    
-    let throughput = (TOTAL_MESSAGES as f64) / total_duration.as_secs_f64();
-    
-    println!("\n==================================================");
-    println!("       Arcella Broker Load Test Results           ");
-    println!("==================================================");
-    println!("Total Messages:      {}", TOTAL_MESSAGES);
-    println!("Senders (Tasks):     {}", NUM_SENDERS);
-    println!("Receivers (Tasks):   {}", NUM_RECEIVERS);
-    println!("--------------------------------------------------");
-    println!("Time to dispatch:    {:?}", dispatch_duration);
-    println!("Total delivery time: {:?}", total_duration);
-    println!("Throughput:          {:.0} msg/sec", throughput);
-    println!("==================================================\n");
 }
 
 // ============================================================================
