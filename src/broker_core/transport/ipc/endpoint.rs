@@ -846,21 +846,23 @@ pub trait EndpointWriterExt: EndpointWriter {
     /// This is the only legitimate path that sends a sequence-consuming
     /// frame type outside `send_data`: retransmissions carry their original
     /// seq and are processed as duplicates by the receiver (§13.4).
-    async fn retransmit_data(
+    fn retransmit_data(
         &mut self,
         frame: Frame,
-    ) -> Result<(), TransportError>
+    ) -> impl Future<Output = Result<(), TransportError>> + Send
     where
         Self: EndpointWriter,
     {
-        if self.session().is_broken() {
-            return Err(broken_error());
-        }
-        // No sequence assignment, no credit check, no UnackedBuffer push.
-        // Fatal latch on I/O error — partial frame on wire is unrecoverable.
-        match self.sender().send_frame(frame).await {
-            Ok(()) => Ok(()),
-            Err(e) => Err(latch_broken(self.session(), e)),
+        async move {
+            if self.session().is_broken() {
+                return Err(broken_error());
+            }
+            // No sequence assignment, no credit check, no UnackedBuffer push.
+            // Fatal latch on I/O error — partial frame on wire is unrecoverable.
+            match self.sender().send_frame(frame).await {
+                Ok(()) => Ok(()),
+                Err(e) => Err(latch_broken(self.session(), e)),
+            }
         }
     }    
 }
