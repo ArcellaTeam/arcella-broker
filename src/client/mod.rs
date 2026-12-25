@@ -58,7 +58,10 @@ use crate::{
             TransportError, 
             TransportResult,
         },
-        subscription::{Subscriber, SubscriptionHandle},
+        subscription::{
+            Subscriber, 
+            SubscriptionHandle
+        },
     },
 };
 #[cfg(all(feature = "ipc", unix))]
@@ -320,10 +323,10 @@ impl BrokerClient {
     /// (`ResolvedEndpoint`). This avoids the expensive lookup in the
     /// `LocalRegistry` (radix trees or wildcard scanning) on every
     /// send, which is critically important for high-load components.
-    pub fn publisher(&self, address: String) -> Publisher {
+    pub fn publisher(self: &Arc<Self>, address: String) -> Publisher {
         Publisher::new(
             address,
-            self.local.clone(),
+            Arc::clone(self),
             self.client_address.clone(),
             self.reply_dispatcher.clone(),
             self.broker.config.clone(),

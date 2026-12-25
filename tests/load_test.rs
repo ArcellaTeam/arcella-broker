@@ -154,6 +154,7 @@ mod l3_channel {
                 let sender_addr = format!("arcella:{}:sender", sender_id);
                 tracing::trace!("Test sender: start task on {}", sender_addr);
                 let client = broker.create_client(client_config.clone(), sender_addr.clone()).unwrap();
+                let client = Arc::new(client);
 
                 // The Publisher is created ONCE per task, which activates and tests its internal cache
                 let publisher = client.publisher(addr_str.clone());
