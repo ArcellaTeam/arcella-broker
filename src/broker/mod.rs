@@ -33,6 +33,7 @@
 //!    initialized, registered in the registry, and bound to the current configuration.
 
 use std::sync::Arc;
+#[cfg(all(feature = "server", unix))]
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -51,14 +52,14 @@ use crate::client::BrokerClient;
 #[cfg(feature = "client")]
 use crate::config::ClientConfig;
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", unix))]
 use crate::broker_core::{
     l3::RegistryIngressBridge,
     security::{SessionManager, HandshakeHandler},
 };
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", unix))]
 use crate::config::ServerConfig;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", unix))]
 use crate::server::BrokerServer;
 
 // ============================================================================
@@ -79,7 +80,7 @@ struct ClientMode {
 ///
 /// Contains the server instance, cancellation token for graceful shutdown,
 /// and an optional join handle for the server task.
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", unix))]
 struct ServerMode {
     /// The broker server instance handling IPC connections.
     server: Arc<BrokerServer<RegistryIngressBridge>>,
@@ -99,7 +100,7 @@ enum BrokerMode {
     Client(ClientMode),
     
     /// Server mode: accepts IPC connections, routes between clients.
-    #[cfg(feature = "server")]
+    #[cfg(all(feature = "server", unix))]
     Server(ServerMode),
 }
 
@@ -269,7 +270,7 @@ impl Broker {
     /// );
     /// broker.run().await?;
     /// ```
-    #[cfg(feature = "server")]
+    #[cfg(all(feature = "server", unix))]
     pub fn as_server(config: BrokerConfig, server_config: ServerConfig) -> Self {
         let config = Arc::new(config);
         let registry = Arc::new(LocalRegistry::new());
@@ -327,11 +328,11 @@ impl Broker {
 
     /// Returns `true` if this broker is in server mode.
     pub fn is_server(&self) -> bool {
-        #[cfg(feature = "server")]
+        #[cfg(all(feature = "server", unix))]
         {
             matches!(self.mode, BrokerMode::Server(_))
         }
-        #[cfg(not(feature = "server"))]
+        #[cfg(not(all(feature = "server", unix)))]
         {
             false
         }
@@ -383,7 +384,7 @@ impl Broker {
     /// # Errors
     /// - Returns `BrokerError::InvalidMode` if called on a client-mode broker.
     /// - Returns `anyhow::Error` if the server encounters a fatal error during operation.
-    #[cfg(feature = "server")]
+    #[cfg(all(feature = "server", unix))]
     pub async fn run(&self) -> anyhow::Result<()> {
         if let BrokerMode::Server(mode) = &self.mode {
             let server = Arc::clone(&mode.server);
@@ -414,7 +415,7 @@ impl Broker {
     /// # Usage
     /// Typically called in response to a SIGINT/SIGTERM signal or when the application
     /// is shutting down.
-    #[cfg(feature = "server")]
+    #[cfg(all(feature = "server", unix))]
     pub fn shutdown(&self) {
         if let BrokerMode::Server(mode) = &self.mode {
             mode.shutdown_token.cancel();

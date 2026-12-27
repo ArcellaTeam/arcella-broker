@@ -17,8 +17,10 @@ use crate::protocol::{
 use crate::broker_core::{
     l2::UnackedBufferError,
     registry::RegistryError,
-    security::HandshakeError,
 };
+
+#[cfg(feature = "ipc")]
+use crate::broker_core::security::HandshakeError;
 
 /// Errors that occur at the broker's transport level during message delivery.
 ///
@@ -76,6 +78,7 @@ pub enum TransportError {
     #[error("Operation is unsupported")]
     Unsupported,
 
+    #[cfg(feature = "ipc")]
     #[error("Handshake error: {0}")]
     Handshake(#[from] HandshakeError),
 

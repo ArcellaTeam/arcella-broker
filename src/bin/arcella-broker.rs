@@ -53,6 +53,7 @@ enum Commands {
     }    
 }
 
+#[cfg(unix)]
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse(); 
@@ -127,4 +128,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("arcella-broker server requires a unix platform (UDS); Windows Named Pipe support lands in Stage 12.");
+    std::process::exit(1);
 }

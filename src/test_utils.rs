@@ -17,6 +17,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 static TRACING_INIT: OnceLock<()> = OnceLock::new();
 
+#[cfg(feature = "client")]
 use crate::{
     broker::Broker,
     client::BrokerClient,
@@ -33,6 +34,7 @@ use crate::broker_core::{
 };
 
 /// Create a test client with a local reestr
+#[cfg(feature = "client")]
 pub fn test_client(address: String) -> Result<BrokerClient, BrokerError> {
     // 1. Initialize config, broker and client
     let broker_config = Broker::default_config();

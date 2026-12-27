@@ -10,16 +10,22 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::broker_core::l2::UnackedBufferError;
 use crate::protocol::Message;
 
 use super::{
     InMemoryEndpoint,
+    TransportResult,
+};
+
+#[cfg(all(feature = "ipc", unix))]
+use super::{
     RemoteHandle,
     TransportError,
-    TransportResult,
     TrySendError,
 };
+
+#[cfg(all(feature = "ipc", unix))]
+use crate::broker_core::l2::UnackedBufferError;
 
 /// A type-safe, type-erased (via Arc) wrapper over a concrete
 /// `Endpoint` implementation.
