@@ -47,6 +47,17 @@ pub struct EgressTx {
     cancel_token: CancellationToken,
 }
 
+impl EgressTx {
+    /// Returns the capacity of the underlying egress channel.
+    ///
+    /// Used by `ResolvedEndpoint::send()` to populate the `index` field
+    /// of `UnackedBufferError::SlotOccupied` when the egress queue is full.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+}
+
 /// Consumer side, owned by the writer actor.
 pub struct EgressRx {
     inner: Receiver<EgressCommand>,

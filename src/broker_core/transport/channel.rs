@@ -201,6 +201,12 @@ impl<T: Send> Sender<T> {
             max_capacity: self.inner.max_capacity(),
         }
     }
+
+    /// Returns the configured capacity of this channel.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
 }
 
 /// Generic asynchronous channel receiver.
