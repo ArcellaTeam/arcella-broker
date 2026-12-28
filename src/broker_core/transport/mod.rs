@@ -75,6 +75,9 @@ pub use in_memory::{
 mod ipc;
 
 #[cfg(all(feature = "ipc", unix))]
+mod remote_handle;
+
+#[cfg(all(feature = "ipc", unix))]
 pub use ipc::{
     create_control_channel,
     create_egress_channel,
@@ -98,4 +101,8 @@ pub use ipc::{
     IPCFramedStream,
     UdsConnector,
     build_pong_frame,
+    writer_actor,
 };
+
+#[cfg(all(feature = "ipc", unix))]
+pub use remote_handle::RemoteHandle;

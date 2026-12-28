@@ -385,7 +385,7 @@ mod tests {
         let p = SubscribeAckPayload::failure(1, SUB_STATUS_INTERNAL_ERROR, &long);
         assert!(p.error_message.len() <= MAX_SUB_ERROR_MSG_LEN);
         assert_eq!(p.error_message.len() % 2, 0); // no split character
-        assert!(std::str::from_utf8(&p.error_message).is_ok());
+        assert!(str::from_utf8(&p.error_message).is_ok());
     }
 
     #[test]

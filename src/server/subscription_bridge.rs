@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 use crate::broker_core::registry::{AttachError, Attachment, LocalRegistry, RouteTarget};
 use crate::broker_core::security::{SessionContext, ServerSessionContext};
@@ -30,7 +31,7 @@ struct Binding {
     /// Detached. Never unregisters the address.
     handle: SubscriptionHandle,
     /// Kept for diagnostics; the pump stops via the binding token, not abort.
-    _pump: tokio::task::JoinHandle<()>,
+    _pump: JoinHandle<()>,
     /// The routing target this session attached to. Held so the attach claim
     /// is released exactly once on teardown (RouteTarget::try_attach contract).
     target: Arc<RouteTarget>,    
@@ -103,7 +104,7 @@ impl SubscriptionBridge {
     ) -> Result<SubscribeAckPayload, SubscriptionError> {
         let request_id = payload.request_id;
 
-        let address = std::str::from_utf8(&payload.address)
+        let address = str::from_utf8(&payload.address)
             .map_err(|_| SubscriptionError::Internal("address is not valid UTF-8".into()))?;
 
         if validate_address(address).is_err() {
@@ -218,7 +219,7 @@ impl SubscriptionBridge {
     ) -> Result<SubscribeAckPayload, SubscriptionError> {
         let request_id = payload.request_id;
 
-        let address = std::str::from_utf8(&payload.address)
+        let address = str::from_utf8(&payload.address)
             .map_err(|_| SubscriptionError::Internal("address is not valid UTF-8".into()))?;
 
         if validate_address(address).is_err() {

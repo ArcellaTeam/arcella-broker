@@ -41,10 +41,21 @@ pub enum EgressCommand {
 // EgressTx / EgressRx
 // ============================================================================
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct EgressTx {
     inner: Sender<EgressCommand>,
     cancel_token: CancellationToken,
+}
+
+impl EgressTx {
+    /// Returns the capacity of the underlying egress channel.
+    ///
+    /// Used by `ResolvedEndpoint::send()` to populate the `index` field
+    /// of `UnackedBufferError::SlotOccupied` when the egress queue is full.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
 }
 
 /// Consumer side, owned by the writer actor.
@@ -185,6 +196,7 @@ impl CreditCoalescer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::task::yield_now;
 
     fn nz(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
@@ -291,7 +303,7 @@ mod tests {
             c2.notified().await;
             c2.take_pending_hot()
         });
-        tokio::task::yield_now().await;
+        yield_now().await;
         coalescer.signal_hot_return();
         assert!(handle.await.unwrap());
     }

@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(received_msg) = subscriber.recv().await {
         println!(
             "Received message type: {:?}", 
-            std::str::from_utf8(&received_msg.msg_type).unwrap()
+            str::from_utf8(&received_msg.msg_type).unwrap()
         );
     }
 

@@ -85,7 +85,7 @@ impl InMemoryTransport {
             match self.registry.lookup(address) {
                 Some(channel) => {
                     // Create a type-erased endpoint
-                    Ok(ResolvedEndpoint::new(InMemoryEndpoint::new(channel)))
+                    Ok(ResolvedEndpoint::new_local(InMemoryEndpoint::new(channel)))
                 }
                 None => Err(TransportError::RecipientNotFound(address.to_string())),
             }
@@ -110,7 +110,7 @@ impl InMemoryTransport {
         message: Message,
     ) -> impl Future<Output = TransportResult<()>> + Send + 'a {
         async move {
-            let address_str = std::str::from_utf8(&message.address)
+            let address_str = str::from_utf8(&message.address)
                 .map_err(|_| TransportError::Protocol(ProtocolError::InvalidAddressUtf8))?;
             
             let endpoint = self.resolve(address_str).await?;

@@ -20,6 +20,7 @@ mod handshake_tests {
     use std::sync::Arc;    
     use bytes::Bytes;
     use tempfile::tempdir;
+    #[cfg(all(feature = "ipc", unix))]
     use tokio::net::UnixListener;
 
     use crate::protocol::{

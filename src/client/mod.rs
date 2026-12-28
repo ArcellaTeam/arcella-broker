@@ -32,15 +32,19 @@
 
 use bytes::Bytes;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
+use tokio::time::timeout;
 
 mod publisher;
 mod reply_dispatcher;
+mod subscription_handle;
+
+#[cfg(all(feature = "ipc", unix))]
+pub mod connection;
 
 use crate::{
     broker::Broker,
     error::BrokerError,
-    config::{ClientConfig, SubscriberConfig},
+    config::ClientConfig,
     protocol::Message,
     broker_core::{
         registry::{
@@ -48,76 +52,27 @@ use crate::{
             AttachError,
             Attachment,
             RegistryError, 
-            RegisterResult,
-            RoutingPolicy,
-            RouteTarget,
             SubscriptionSlot,
         },
         transport::{
-            InMemoryTransport, 
+            InMemoryEndpoint,
+            InMemoryTransport,
+            ResolvedEndpoint, 
             TransportError, 
             TransportResult,
         },
-        subscription::{Subscriber, SubscriptionHandle}
+        subscription::{
+            Subscriber, 
+            SubscriptionHandle
+        },
     },
 };
+#[cfg(all(feature = "ipc", unix))]
+use crate::broker_core::transport::RemoteHandle;
 
 use publisher::Publisher;
 use reply_dispatcher::ReplyDispatcher;
-
-/// RAII guard for a client consumer binding.
-///
-/// Owns two things that must be released together:
-/// - the `SubscriptionHandle` (binding-scoped cancellation token);
-/// - the claim taken by [`RouteTarget::try_attach`] on the address.
-///
-/// Dropping this guard detaches the consumer AND releases the claim: the
-/// Exclusive attach flag is cleared, or the LoadBalanced consumer counter is
-/// decremented. The address itself, its queue and buffered messages are never
-/// touched — address lifecycle belongs to the control plane.
-///
-/// Without this pairing the claim would leak: an Exclusive address would stay
-/// permanently occupied, and a LoadBalanced group would never observe emptiness.
-#[must_use = "dropping the handle immediately detaches the consumer"]
-pub struct ClientSubscriptionHandle {
-    handle: SubscriptionHandle,
-    target: Arc<RouteTarget>,
-}
-
-impl ClientSubscriptionHandle {
-    fn new(handle: SubscriptionHandle, target: Arc<RouteTarget>) -> Self {
-        Self { handle, target }
-    }
-
-    /// Returns the logical address this binding is attached to.
-    #[inline]
-    pub fn address(&self) -> &str {
-        self.handle.address()
-    }
-
-    /// Returns a reference to the binding-scoped cancellation token.
-    #[inline]
-    pub fn cancel_token(&self) -> &CancellationToken {
-        self.handle.cancel_token()
-    }
-
-    /// Whether this binding has been detached.
-    #[inline]
-    pub fn is_detached(&self) -> bool {
-        self.handle.is_detached()
-    }
-}
-
-impl Drop for ClientSubscriptionHandle {
-    fn drop(&mut self) {
-        // Stop the consumer FIRST, then release the claim. The reverse order
-        // would let a new Exclusive consumer attach while this one is still
-        // reading from the same queue.
-        self.handle.cancel_token().cancel();
-        self.target.detach();
-        // `handle` drops next; its own cancel is idempotent.
-    }
-}
+use subscription_handle::ClientSubscriptionHandle;
 
 /// The primary client interface for interacting with the Arcella message broker.
 ///
@@ -138,6 +93,13 @@ pub struct BrokerClient {
     /// Transport layer for intra-process delivery.
     pub(crate) local: Arc<InMemoryTransport>,
 
+    /// Handle for hybrid routing: when present, messages for non-local addresses
+    /// are forwarded to the remote broker via this handle.
+    /// None means the client operates in pure in-memory mode.
+    /// Populated during IPC connection establishment (Stage 7+).
+    #[cfg(all(feature = "ipc", unix))]
+    pub(crate) remote: Option<RemoteHandle>,    
+    
     /// The unique logical address of this client within the broker's namespace
     /// (for example, "arcella:core:http-handler").
     client_address: String,
@@ -203,6 +165,8 @@ impl BrokerClient {
         Ok(Self { 
             broker, 
             local,
+            #[cfg(all(feature = "ipc", unix))]
+            remote: None,
             client_address,
             _reply_handle: reply_handle,
             reply_dispatcher,
@@ -214,6 +178,38 @@ impl BrokerClient {
     pub fn client_address(&self) -> &str {
         &self.client_address
     }
+
+    /// Resolves an address to a transport endpoint using hybrid routing.
+    ///
+    /// # Algorithm
+    /// 1. Check `LocalRegistry` for an exact or wildcard match (in-memory delivery).
+    /// 2. If no local route exists and `remote` handle is present, fall back to IPC.
+    /// 3. If neither is available, return `RecipientNotFound`.
+    ///
+    /// This method is the single point of routing decision for both the cold path
+    /// (`send`/`request`) and the hot path (`UnifiedPublisher` cache population).
+    ///
+    /// # Feature gating
+    /// Without the "ipc" feature, step 2 is skipped entirely: the client
+    /// operates in pure in-memory mode and `remote` is always `None`.
+    pub fn route(&self, address: &str) -> TransportResult<ResolvedEndpoint> {
+        // 1. Local-first: check the in-memory registry
+        if let Some(target) = self.broker.registry.lookup(address) {
+            let ep = InMemoryEndpoint::new(target);
+            return Ok(ResolvedEndpoint::new_local(ep));
+        }
+
+        // 2. Remote fallback: forward to the connected broker via IPC
+        #[cfg(all(feature = "ipc", unix))]
+        if let Some(ref remote) = self.remote {
+            if remote.is_active() {
+                return Ok(ResolvedEndpoint::new_remote(remote.clone()));
+            }
+        }
+
+        // 3. No route found
+        Err(TransportError::RecipientNotFound(address.to_string()))
+    }    
 
     /// Creates a subscription to messages at the specified logical address.
     ///
@@ -277,10 +273,10 @@ impl BrokerClient {
     /// (`ResolvedEndpoint`). This avoids the expensive lookup in the
     /// `LocalRegistry` (radix trees or wildcard scanning) on every
     /// send, which is critically important for high-load components.
-    pub fn publisher(&self, address: String) -> Publisher {
+    pub fn publisher(self: &Arc<Self>, address: String) -> Publisher {
         Publisher::new(
             address,
-            self.local.clone(),
+            Arc::clone(self),
             self.client_address.clone(),
             self.reply_dispatcher.clone(),
             self.broker.config.clone(),
@@ -296,7 +292,12 @@ impl BrokerClient {
     /// Use this method for rare or one-off messages. For frequent sending to
     ///  the same address, it is preferable to use `self.publisher(address).send()`.
     pub async fn send(&self, message: Message) -> TransportResult<()> {
-        self.local.send(message).await
+        let address = match str::from_utf8(&message.address) {
+            Ok(address) => address,
+            Err(_) => return self.local.send(message).await,
+        };
+        let endpoint = self.route(address)?;
+        endpoint.send(message).await
     }
 
     /// Sends a request and waits for a reply (InOut / Request-Response pattern).
@@ -333,10 +334,18 @@ impl BrokerClient {
             .map_err(TransportError::Registry)?; 
 
         // Sending the request
-        self.local.send(message).await?;
+        match std::str::from_utf8(&message.address) {
+            Ok(address) => {
+                let endpoint = self.route(address)?;
+                endpoint.send(message).await?;
+            }
+            Err(_) => {
+                self.local.send(message).await?;
+            }
+        };
 
         // Waiting for the reply with a timeout
-        match tokio::time::timeout(self.broker.config.request_timeout(), receiver).await {
+        match timeout(self.broker.config.request_timeout(), receiver).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(TransportError::ConnectionClosed),
             Err(_) => Err(TransportError::Timeout),
@@ -563,5 +572,160 @@ mod tests {
         for addr in &addresses {
             broker.delete_address(addr).expect(&format!("Failed to delete address {}", addr));
         }
-    }    
+    }
+
+    #[tokio::test]
+    async fn test_route_local_priority_over_remote() {
+        // Even if remote is set, a locally registered address must resolve to Local
+        let broker = Arc::new(Broker::default());
+        let client = broker.create_client(ClientConfig::default(), "test:client".into()).unwrap();
+        let address = "arcella:test:routed";
+
+        // Register address locally
+        broker.create_address(address.to_string(), AddressSpec::exclusive(1024)).unwrap();
+
+        // route() must return Local regardless of remote state
+        let result = client.route(address);
+        assert!(result.is_ok(), "route must succeed for registered address");
+        let ep = result.unwrap();
+        assert!(ep.is_valid(), "resolved local endpoint must be valid");
+    }
+
+    #[tokio::test]
+    async fn test_route_not_found_without_remote() {
+        let broker = Arc::new(Broker::default());
+        let client = broker.create_client(ClientConfig::default(), "test:client".into()).unwrap();
+
+        // No local registration, no remote → RecipientNotFound
+        let result = client.route("arcella:test:missing");
+        assert!(
+            matches!(result, Err(TransportError::RecipientNotFound(ref addr)) if addr == "arcella:test:missing"),
+            "unregistered address without remote must return RecipientNotFound, got: {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn test_route_wildcard_local_match() {
+        let broker = Arc::new(Broker::default());
+        let client = broker.create_client(ClientConfig::default(), "test:client".into()).unwrap();
+
+        // Register a wildcard pattern
+        broker.create_address("arcella:test:**".to_string(), AddressSpec::exclusive(1024)).unwrap();
+
+        // Concrete address matching the wildcard must resolve to Local
+        let result = client.route("arcella:test:concrete:path");
+        assert!(result.is_ok(), "wildcard-matched address must resolve successfully");
+        assert!(result.unwrap().is_valid());
+    }
+
+    #[cfg(all(feature = "ipc", unix))]
+    mod route_remote_tests {
+        use std::num::NonZeroUsize;
+        use tokio_util::sync::CancellationToken;
+
+        use super::*;
+
+        use crate::broker_core::l2::HotBuffer;
+        use crate::broker_core::security::ClientSessionContext;
+        use crate::broker_core::transport::{
+            create_egress_channel,
+            EgressCommand,
+            EgressRx,
+            RemoteHandle,
+        };
+        use crate::protocol::ServerLimits;
+
+        fn attach_remote(client: &mut BrokerClient, capacity: usize) -> EgressRx {
+            let token = CancellationToken::new();
+            let (tx, rx) = create_egress_channel(
+                NonZeroUsize::new(capacity).unwrap(),
+                token,
+            );
+            let limits = ServerLimits {
+                hot_credit: capacity as u32,
+                ..ServerLimits::default()
+            };
+            let (hot_tx, _hot_rx) = HotBuffer::new(capacity);
+            let ctx = Arc::new(ClientSessionContext::new(
+                1,
+                [0xBB; 32],
+                limits,
+                Arc::new(hot_tx),
+            ));
+            client.remote = Some(RemoteHandle::new(tx, ctx));
+            rx
+        }
+
+        #[tokio::test]
+        async fn test_route_remote_fallback_when_no_local() {
+            let broker = Arc::new(Broker::default());
+            let mut client = broker.create_client(ClientConfig::default(), "test:client".into()).unwrap();
+            let mut egress_rx = attach_remote(&mut client, 4);
+
+            // No local registration, but remote is active → Remote endpoint
+            let result = client.route("arcella:remote:only");
+            assert!(
+                result.is_ok(),
+                "route must succeed via remote fallback, got: {:?}",
+                result
+            );
+            let ep = result.unwrap();
+            assert!(ep.is_valid(), "remote endpoint must be valid");
+
+            let msg = test_utils::dummy_in_only_message(
+                Bytes::from_static(b"test"),
+                Bytes::from_static(b"arcella:remote:only"),
+                Bytes::from_static(b"payload"),
+            );
+            ep.send(msg).await.expect("remote send must enqueue into egress");
+
+            let cmd = egress_rx.recv().await.expect("egress queue must contain the command");
+            match cmd {
+                EgressCommand::Data { address, messages } => {
+                    assert_eq!(address, Bytes::from_static(b"arcella:remote:only"));
+                    assert_eq!(messages.len(), 1);
+                }
+            }
+
+        }
+
+        #[tokio::test]
+        async fn test_route_inactive_remote_falls_through_to_not_found() {
+            let broker = Arc::new(Broker::default());
+            let mut client = broker.create_client(ClientConfig::default(), "test:client".into()).unwrap();
+
+            // Attach remote, then drop the egress receiver: the channel closes
+            // and the handle becomes inactive.
+            let egress_rx = attach_remote(&mut client, 4);
+            drop(egress_rx);
+
+            // Inactive remote + no local → RecipientNotFound
+            let result = client.route("arcella:test:inactive");
+            assert!(
+                matches!(result, Err(TransportError::RecipientNotFound(_))),
+                "inactive remote must fall through to RecipientNotFound, got: {:?}",
+                result
+            );
+        }
+
+        #[tokio::test]
+        async fn test_route_local_takes_priority_over_active_remote() {
+            let broker = Arc::new(Broker::default());
+            let mut client = broker.create_client(ClientConfig::default(), "test:client".into()).unwrap();
+            let _egress_rx = attach_remote(&mut client, 4);
+
+            let address = "arcella:test:priority";
+            broker.create_address(address.to_string(), AddressSpec::exclusive(1024)).unwrap();
+
+            // Local exists AND remote is active → must resolve to Local
+            let result = client.route(address);
+            assert!(
+                result.is_ok(),
+                "local route must win over active remote, got: {:?}",
+                result
+            );
+            assert!(result.unwrap().is_valid());
+        }
+    }                    
 }

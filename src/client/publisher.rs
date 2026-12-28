@@ -38,7 +38,6 @@ use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 
 use crate::{
     broker_core::transport::{
-        InMemoryTransport,
         ResolvedEndpoint,
         TransportError,
         TransportResult
@@ -47,7 +46,10 @@ use crate::{
     protocol::Message,
 };
 
-use super::ReplyDispatcher;
+use super::{
+    BrokerClient, 
+    ReplyDispatcher
+};
 
 /// A universal message publisher for a given logical address.
 ///
@@ -66,8 +68,9 @@ pub struct Publisher
     /// The target logical address of the recipient (e.g., "arcella:core:users").
     address: String,
 
-    /// A reference to the transport layer used for address resolution and sending.
-    transport: Arc<InMemoryTransport>,
+    /// Reference to the parent client for hybrid route resolution.
+    /// Replaces direct `InMemoryTransport` access to support IPC fallback.
+    client: Arc<BrokerClient>,
 
     /// Address of the reply queue (copied from `BrokerClient`).
     /// Used for InOut (Request-Reply) mode to guarantee
@@ -85,7 +88,7 @@ pub struct Publisher
     broker_config: Arc<BrokerConfig>, 
 
     /// Cache of the resolved endpoint. `None` means the address has not yet been resolved
-    /// or the cache was forcibly invalidated due to a delivery error.
+    /// Stores a hybrid endpoint (local or remote) resolved via `BrokerClient::route()`.
     cached_endpoint: RwLock<Option<ResolvedEndpoint>>,
 }
 
@@ -97,14 +100,14 @@ impl Publisher
     /// initiates the "cold path" with full address resolution.
     pub(crate) fn new(
         address: String, 
-        transport: Arc<InMemoryTransport>, 
+        client: Arc<BrokerClient>, 
         reply_address: String, 
         reply_dispatcher: Arc<ReplyDispatcher>,
         broker_config: Arc<BrokerConfig>,
     ) -> Self {
         Self {
             address,
-            transport,
+            client,
             reply_address: Bytes::from(reply_address),
             reply_dispatcher,
             broker_config,
@@ -120,7 +123,7 @@ impl Publisher
     ///    If the endpoint exists and `is_valid()` returns `true` (the slot version
     ///    is fresh and the channel is not closed), it is returned immediately.
     /// 2. **Address Resolution (Slow Path)**: If the cache is empty or invalid,
-    ///    `transport.resolve` is called, which performs a registry lookup (O(L) or O(N) for wildcard).
+    ///    `client.route` is called, which performs hybrid routing (local registry + IPC fallback).
     /// 3. **Upgradable Read**: Before writing to the cache, it checks whether
     ///    another thread has updated the cache while the current thread was performing
     ///    the "slow" resolution.
@@ -142,8 +145,8 @@ impl Publisher
             }
         }
 
-        // 2. Slow path: address resolution via the transport (registry access)
-        let resolved_ep = self.transport.resolve(&self.address).await?;
+        // 2. Slow path: hybrid route resolution via the client
+        let resolved_ep = self.client.route(&self.address)?;
 
         // 3. Check before updating (avoid unnecessary lock privilege escalation)
         let guard = self.cached_endpoint.upgradable_read();
@@ -185,7 +188,7 @@ impl Publisher
     pub async fn send(&self, message: Message) -> TransportResult<()> {
         let ep = self.get_or_resolve_endpoint().await?;
 
-        self.transport.send_to(&ep, message).await.map_err(|e| {
+        ep.send(message).await.map_err(|e| {
             if matches!(e, TransportError::ConnectionClosed)  { self.invalidate_cache() };
             e
         })
@@ -223,7 +226,7 @@ impl Publisher
             .register_waiter(message_id)
             .map_err(TransportError::Registry)?; 
 
-        self.transport.send_to(&ep, message).await.map_err(|e| {
+        ep.send(message).await.map_err(|e| {
             if matches!(e, TransportError::ConnectionClosed) { self.invalidate_cache() };
             e
         })?; 
