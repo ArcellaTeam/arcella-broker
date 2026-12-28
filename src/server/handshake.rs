@@ -132,7 +132,7 @@ where
     }
 
     // 7. Register the session in SessionManager
-    let prefix_str = std::str::from_utf8(&hello.auth_data)
+    let prefix_str = str::from_utf8(&hello.auth_data)
         .map_err(HandshakeError::InvalidSourcePrefixUtf8)?;
 
 								

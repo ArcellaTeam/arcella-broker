@@ -101,6 +101,7 @@ pub use ipc::{
     IPCFramedStream,
     UdsConnector,
     build_pong_frame,
+    writer_actor,
 };
 
 #[cfg(all(feature = "ipc", unix))]

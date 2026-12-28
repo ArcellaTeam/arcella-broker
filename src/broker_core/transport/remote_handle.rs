@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use crate::broker_core::security::ClientSessionContext;
+use crate::broker_core::security::{ClientSessionContext, SessionContext};
 
 use super::ipc::EgressTx;
 
@@ -58,9 +58,9 @@ impl RemoteHandle {
         &self.session_ctx
     }
 
-    /// Checks if the underlying egress channel is still open.
+    /// Checks if the underlying egress channel is still open and the session is not broken.
     #[inline]
     pub fn is_active(&self) -> bool {
-        !self.egress_tx.is_closed()
+        !self.egress_tx.is_closed() && !self.session_ctx.l2_state().is_broken()
     }
 }

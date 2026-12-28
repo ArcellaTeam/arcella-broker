@@ -11,6 +11,7 @@ use bytes::Bytes;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
+use tokio::task::yield_now;
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::Message;
@@ -302,7 +303,7 @@ mod tests {
             c2.notified().await;
             c2.take_pending_hot()
         });
-        tokio::task::yield_now().await;
+        yield_now().await;
         coalescer.signal_hot_return();
         assert!(handle.await.unwrap());
     }

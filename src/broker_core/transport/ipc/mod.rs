@@ -13,6 +13,7 @@ mod egress;
 mod endpoint;
 mod transport;
 mod uds;
+mod writer;
 
 pub use connector::IPCConnector;
 pub use control::{
@@ -38,10 +39,12 @@ pub use endpoint::{
     IPCEndpointReader,
     IPCEndpointWriter,
     FrameSender,
+    payload_ceiling,
     build_pong_frame,
 };
 pub use transport::IPCFramedStream;
 pub use uds::UdsConnector;
+pub use writer::writer_actor;
 
 #[cfg(test)]
 mod integration_test;

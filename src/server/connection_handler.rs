@@ -29,6 +29,7 @@ use crate::broker_core::transport::{
     create_control_channel, 
     create_egress_channel,
     create_generic_channel,
+    writer_actor,
     CreditCoalescer,
     IPCEndpoint, 
     TransportError,
@@ -38,7 +39,6 @@ use crate::protocol::Frame;
 use super::{
     SubscriptionBridge,
     perform_handshake,
-    writer_actor,
     reader_loop,
 };
 

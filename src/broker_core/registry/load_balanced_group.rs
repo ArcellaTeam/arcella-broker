@@ -13,6 +13,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use parking_lot::RwLock;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::broker_core::{
@@ -30,7 +31,7 @@ pub struct LoadBalancedGroup {
     pub(crate) slot: Arc<SubscriptionSlot>,
 
     /// Control handle for the background dispatcher task
-    dispatcher_handle: RwLock<Option<tokio::task::JoinHandle<()>>>,
+    dispatcher_handle: RwLock<Option<JoinHandle<()>>>,
 
     /// Version for invalidating the InMemoryEndpoint cache
     version: AtomicU64,

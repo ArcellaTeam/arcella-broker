@@ -63,6 +63,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 use crate::protocol::Frame;
 
@@ -286,6 +287,7 @@ impl UnackedBufferInner {
 pub struct UnackedBuffer {
     inner: Mutex<UnackedBufferInner>,
     capacity: usize,
+    slot_freed: Notify,
 }
 
 impl UnackedBuffer {
@@ -303,6 +305,7 @@ impl UnackedBuffer {
         Self {
             inner: Mutex::new(UnackedBufferInner::with_capacity(capacity)),
             capacity,
+            slot_freed: Notify::new(),
         }
     }
 
@@ -345,12 +348,61 @@ impl UnackedBuffer {
         self.remove(sequence)
     }
 
+    /// Acknowledges all frames with `sequence <= max_sequence` (cumulative mode).
+    ///
+    /// Returns the number of removed slots — used by the caller to replenish
+    /// the outgoing credit pool by the same amount (`replenish_multiple`).
+    ///
+    /// Idempotent: calling twice with the same `max_sequence` returns 0 the
+    /// second time. Duplicate cumulative Acks from the peer are therefore safe.
+    ///
+    /// # Performance
+    ///
+    /// O(k) where k is the number of acknowledged frames. On an ordered stream
+    /// with in-order Acks this is typically the whole buffer, which is still
+    /// O(hot_credit) and thus O(1) per session.
+    pub fn acknowledge_cumulative(&self, max_sequence: u64) -> usize {
+        let removed = self.inner.lock().acknowledge_cumulative(max_sequence);
+        if removed > 0 {
+            // One wake for all freed slots: the writer re-checks is_full()
+            // and dequeues as many commands as slots are available.
+            self.slot_freed.notify_waiters();
+        }
+        removed
+    }
+
     /// Removes a frame by sequence number.
     ///
     /// Returns `true` if the frame was found and removed.
     pub fn remove(&self, sequence: u64) -> bool {
-        self.inner.lock().remove(sequence)
+        let removed = self.inner.lock().remove(sequence);
+        if removed {
+            self.slot_freed.notify_waiters();
+        }
+        removed
     } 
+
+    pub fn remove_with_address(&self, sequence: u64) -> Option<Bytes> {
+        let addr = {
+            let mut inner = self.inner.lock();
+            
+            // Fast path: голова очереди
+            if inner.slots.front().is_some_and(|s| s.sequence == sequence) {
+                return inner.slots.pop_front().map(|slot| slot.address);
+            }
+
+            // Slow path: бинарный поиск
+            match inner.slots.binary_search_by_key(&sequence, |s| s.sequence) {
+                Ok(idx) => inner.slots.remove(idx).map(|slot| slot.address),
+                Err(_) => None,
+            }
+        };
+
+        if addr.is_some() {
+            self.slot_freed.notify_waiters();
+        }
+        addr
+    }    
 
     /// Non-destructive lookup of a stored frame (§9.6.2).
     ///
@@ -431,41 +483,46 @@ impl UnackedBuffer {
         self.capacity
     }
 
-    pub fn remove_with_address(&self, sequence: u64) -> Option<Bytes> {
-        let mut inner = self.inner.lock();
-        
-        // Fast path: голова очереди
-        if inner.slots.front().is_some_and(|s| s.sequence == sequence) {
-            return inner.slots.pop_front().map(|slot| slot.address);
-        }
+    /// Waits until at least one slot is freed (acknowledged or removed).
+    ///
+    /// # Wakeup safety
+    /// The waiter registers itself with the internal `Notify` BEFORE checking
+    /// occupancy, so a slot release can never be lost:
+    ///
+    /// - a release that happens before registration is observed by the
+    ///   `is_full()` check (the method returns immediately);
+    /// - a release that happens after registration wakes the waiter, because
+    ///   the release paths call `notify_waiters` and the future is already
+    ///   registered via `enable()`.
+    ///
+    /// `notify_waiters` stores no permit, so a release that happened before
+    /// any waiter existed cannot produce a stale wakeup later.
+    ///
+    /// # Single-pusher invariant
+    /// The writer is the only pusher and the intended caller, so once this
+    /// returns the free slot stays free until the writer occupies it.
+    /// `push` still performs its own defensive check.
+    pub async fn wait_for_free_slot(&self) {
+        loop {
+            let notified = self.slot_freed.notified();
+            tokio::pin!(notified);
+            // Register before the occupancy check: a concurrent release must
+            // either see this waiter (and wake it) or precede the check (and
+            // be observed by it). This ordering is what makes `notify_waiters`
+            // wakeup-safe here.
+            notified.as_mut().enable();
 
-        // Slow path: бинарный поиск
-        match inner.slots.binary_search_by_key(&sequence, |s| s.sequence) {
-            Ok(idx) => inner.slots.remove(idx).map(|slot| slot.address),
-            Err(_) => None,
+            if !self.is_full() {
+                return;
+            }
+
+            notified.await;
         }
     }    
 
     /// Marks a frame as retransmitted: resets its timer and bumps the counter.
     pub fn mark_retransmitted(&self, sequence: u64) {
         self.inner.lock().mark_retransmitted(sequence)
-    }
-
-    /// Acknowledges all frames with `sequence <= max_sequence` (cumulative mode).
-    ///
-    /// Returns the number of removed slots — used by the caller to replenish
-    /// the outgoing credit pool by the same amount (`replenish_multiple`).
-    ///
-    /// Idempotent: calling twice with the same `max_sequence` returns 0 the
-    /// second time. Duplicate cumulative Acks from the peer are therefore safe.
-    ///
-    /// # Performance
-    ///
-    /// O(k) where k is the number of acknowledged frames. On an ordered stream
-    /// with in-order Acks this is typically the whole buffer, which is still
-    /// O(hot_credit) and thus O(1) per session.
-    pub fn acknowledge_cumulative(&self, max_sequence: u64) -> usize {
-        self.inner.lock().acknowledge_cumulative(max_sequence)
     }
 }
 
@@ -523,6 +580,8 @@ mod tests {
     use bytes::Bytes;
     use std::sync::Arc;
     use std::thread;
+    use tokio::task::yield_now;
+    use tokio::time::timeout;
         
     use crate::protocol::{Frame, FrameType};
 
@@ -800,5 +859,79 @@ mod tests {
         assert_eq!(removed, 3);
         assert_eq!(buffer.len(), 2); // 8, 10 remain
         assert_eq!(buffer.base_sequence(), Some(8));
-    }    
+    }
+
+    #[tokio::test]
+    async fn wait_for_free_slot_wakes_on_acknowledge() {
+        let buffer = Arc::new(UnackedBuffer::new(1));
+        buffer.push(1, dummy_frame(b"x"), dummy_address()).unwrap();
+        assert!(buffer.is_full());
+
+        let buffer_clone = Arc::clone(&buffer);
+        let handle = tokio::spawn(async move {
+            buffer_clone.wait_for_free_slot().await;
+        });
+
+        // Give the waiter time to register
+        yield_now().await;
+
+        // Free the slot
+        buffer.acknowledge(1);
+
+        // Waiter should complete
+        timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("waiter should wake on acknowledge")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_free_slot_wakes_on_cumulative_ack() {
+        let buffer = Arc::new(UnackedBuffer::new(2));
+        buffer.push(1, dummy_frame(b"a"), dummy_address()).unwrap();
+        buffer.push(2, dummy_frame(b"b"), dummy_address()).unwrap();
+        assert!(buffer.is_full());
+
+        let buffer_clone = Arc::clone(&buffer);
+        let handle = tokio::spawn(async move {
+            buffer_clone.wait_for_free_slot().await;
+        });
+
+        yield_now().await;
+
+        // Free both slots at once
+        buffer.acknowledge_cumulative(2);
+
+        timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("waiter should wake on cumulative ack")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_free_slot_wakes_only_when_slot_freed() {
+        let buffer = Arc::new(UnackedBuffer::new(2));
+        buffer.push(1, dummy_frame(b"a"), dummy_address()).unwrap();
+        buffer.push(2, dummy_frame(b"b"), dummy_address()).unwrap();
+        assert!(buffer.is_full());
+
+        let buffer_clone = Arc::clone(&buffer);
+        let mut handle = tokio::spawn(async move {
+            buffer_clone.wait_for_free_slot().await;
+        });
+
+        yield_now().await;
+
+        assert!(!buffer.acknowledge(999));
+        
+        let result = timeout(Duration::from_millis(50), &mut handle).await;
+        assert!(result.is_err(), "waiter should remain blocked while buffer is full");
+
+        assert!(buffer.acknowledge(1));
+        
+        timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("waiter should wake when slot is freed")
+            .unwrap();
+    }
 }

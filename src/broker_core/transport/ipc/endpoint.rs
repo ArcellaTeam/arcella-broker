@@ -152,7 +152,7 @@ const MIN_PAYLOAD_CEILING: u32 = 24;
 /// unreachable from the endpoint API: an oversized frame is rejected *before*
 /// a sequence number is assigned, instead of failing inside `start_send`.
 #[inline]
-fn payload_ceiling(max_frame_size: u32) -> u32 {
+pub fn payload_ceiling(max_frame_size: u32) -> u32 {
     max_frame_size
         .saturating_sub(FRAME_OVERHEAD as u32)
         .min(FRAME_MAX_PAYLOAD_LENGTH)

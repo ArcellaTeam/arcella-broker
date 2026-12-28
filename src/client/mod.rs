@@ -32,10 +32,14 @@
 
 use bytes::Bytes;
 use std::sync::Arc;
+use tokio::time::timeout;
 
 mod publisher;
 mod reply_dispatcher;
 mod subscription_handle;
+
+#[cfg(all(feature = "ipc", unix))]
+pub mod connection;
 
 use crate::{
     broker::Broker,
@@ -288,7 +292,12 @@ impl BrokerClient {
     /// Use this method for rare or one-off messages. For frequent sending to
     ///  the same address, it is preferable to use `self.publisher(address).send()`.
     pub async fn send(&self, message: Message) -> TransportResult<()> {
-        self.local.send(message).await
+        let address = match str::from_utf8(&message.address) {
+            Ok(address) => address,
+            Err(_) => return self.local.send(message).await,
+        };
+        let endpoint = self.route(address)?;
+        endpoint.send(message).await
     }
 
     /// Sends a request and waits for a reply (InOut / Request-Response pattern).
@@ -325,10 +334,18 @@ impl BrokerClient {
             .map_err(TransportError::Registry)?; 
 
         // Sending the request
-        self.local.send(message).await?;
+        match std::str::from_utf8(&message.address) {
+            Ok(address) => {
+                let endpoint = self.route(address)?;
+                endpoint.send(message).await?;
+            }
+            Err(_) => {
+                self.local.send(message).await?;
+            }
+        };
 
         // Waiting for the reply with a timeout
-        match tokio::time::timeout(self.broker.config.request_timeout(), receiver).await {
+        match timeout(self.broker.config.request_timeout(), receiver).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(TransportError::ConnectionClosed),
             Err(_) => Err(TransportError::Timeout),

@@ -18,6 +18,15 @@ use super::{
 };
 
 #[cfg(all(feature = "ipc", unix))]
+use std::slice::from_ref;
+
+#[cfg(all(feature = "ipc", unix))]
+use crate::protocol::payloads::DataPayload;
+
+#[cfg(all(feature = "ipc", unix))]
+use crate::protocol::ProtocolError;
+
+#[cfg(all(feature = "ipc", unix))]
 use super::{
     RemoteHandle,
     TransportError,
@@ -25,7 +34,13 @@ use super::{
 };
 
 #[cfg(all(feature = "ipc", unix))]
-use crate::broker_core::l2::UnackedBufferError;
+use super::ipc::payload_ceiling;
+
+#[cfg(all(feature = "ipc", unix))]
+use super::super::{
+    l2::UnackedBufferError,
+    security::SessionContext,
+};
 
 /// A type-safe, type-erased (via Arc) wrapper over a concrete
 /// `Endpoint` implementation.
@@ -104,15 +119,37 @@ impl ResolvedEndpoint {
 
             #[cfg(all(feature = "ipc", unix))]
             ResolvedEndpointInner::Remote(handle) => {
-                // Non-blocking enqueue into bounded egress channel.
-                // The channel capacity equals hot_credit (set during create_egress_channel).
-                // try_send_data provides fail-fast backpressure per L2 §13.5.3:
-                // - Full => UnackedBuffer error (retryable, no allocation)
-                // - Disconnected => ConnectionClosed (writer actor gone)
-                //
-                // Full batching and credit-aware flow control will be implemented
-                // in Writer integration (Stage 8+). For now, each message is wrapped
-                // in a single-element Vec as the minimal valid EgressCommand::Data.
+                // 1. Session liveness check
+                if handle.session_ctx().l2_state().is_broken() {
+                    return Err(TransportError::Session("session is broken".into()));
+                }
+
+                // 2. Pre-flight validation (§13.3 legal rejections before enqueue)
+                let ceiling = payload_ceiling(
+                    handle.session_ctx().limits().max_frame_size
+                );
+                
+                // We use a dummy sequence (0) because it doesn't affect the encoded size.
+                let payload = DataPayload::new(
+                    0, 
+                    message.address.clone(), 
+                    from_ref(&message)
+                );
+                
+                let encoded_size = payload.validate().map_err(|e| {
+                    TransportError::Protocol(ProtocolError::PayloadError(e))
+                })?;                
+
+                if encoded_size as u32 > ceiling {
+                    return Err(TransportError::Protocol(
+                        ProtocolError::UnexpectedFrame(
+                            format!("payload size {} exceeds negotiated ceiling {}", encoded_size, ceiling)
+                        )
+                    ));
+                }
+
+                // 3. Non-blocking enqueue into bounded egress channel.
+                // try_send_data provides fail-fast backpressure per L2 §13.5.3.
                 let address = message.address.clone();
                 handle.egress_tx
                     .try_send_data(address, vec![message])

@@ -55,7 +55,7 @@ tokio = { version = "1.55", features = ["rt-multi-thread", "sync", "time", "macr
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [features]
-default = ["client"]
+default = ["client", "server"]
 
 # --- Roles ---
 # Pure in-process client: registry + in-memory transport, no stream I/O.

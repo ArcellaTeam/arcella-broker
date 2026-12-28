@@ -44,7 +44,7 @@ pub mod broker_core;
 pub mod client;
 
 /// Server-side components for handling incoming connections (IPC/Network).
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", unix))]
 pub mod server;
 
 /// Utility functions and helpers for testing the broker.

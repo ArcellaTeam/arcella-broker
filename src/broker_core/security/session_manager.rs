@@ -20,6 +20,7 @@ use std::sync::{
     atomic::Ordering,
     RwLock,
 };
+use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration};
 
 use crate::broker_core::l2::{HotBufferSender, SessionState};
@@ -213,7 +214,7 @@ impl SessionManager {
         self: &Arc<Self>,
         timeout_ms: u64,
         interval_ms: u64,
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> JoinHandle<()> {
         let manager = Arc::clone(self);
         let mut interval = interval(
             Duration::from_millis(interval_ms)

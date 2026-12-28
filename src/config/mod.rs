@@ -30,6 +30,9 @@ pub const MAX_CHANNEL_CAPACITY: usize = 65_536;
 /// Absolute maximum capacity for reply channels.
 pub const MAX_REPLY_CHANNEL_CAPACITY: usize = 65_536;
 
+/// Default maximum number of retransmission attempts for unacknowledged frames.
+pub const DEFAULT_MAX_RETRANSMIT_ATTEMPTS: u32 = 5;
+
 // ============================================================================
 // Timing & Routing Constants
 // ============================================================================
@@ -130,12 +133,18 @@ impl BrokerConfig {
 pub struct ClientConfig {
     /// Capacity of the client channel for dispatching responses in InOut (Request/Response) mode.
     pub reply_channel_capacity: usize,
+    
+    /// Maximum number of retransmission attempts for unacknowledged frames (§13.6, §14).
+    /// Local configuration parameter, not negotiated via Welcome.
+    /// Default: 5 attempts.
+    pub max_retransmit_attempts: u32,    
 }
 
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             reply_channel_capacity: DEFAULT_REPLY_CHANNEL_CAPACITY,
+            max_retransmit_attempts: DEFAULT_MAX_RETRANSMIT_ATTEMPTS,
         }
     }
 }
@@ -152,6 +161,13 @@ impl ClientConfig {
         self.reply_channel_capacity = capacity;
         Ok(self)
     }
+
+    /// Sets the maximum number of retransmission attempts (§14).
+    #[must_use]
+    pub fn with_max_retransmit_attempts(mut self, attempts: u32) -> Self {
+        self.max_retransmit_attempts = attempts;
+        self
+    }    
 }
 
 /// Configuration for an individual subscriber (specific channel).

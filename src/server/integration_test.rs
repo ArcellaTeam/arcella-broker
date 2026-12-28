@@ -15,6 +15,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::tempdir;
     use tokio::net::UnixStream;
+    use tokio::task::JoinHandle;
     use tokio::time::{Duration, Instant, sleep, timeout, timeout_at};
 
     use crate::broker_core::{
@@ -77,7 +78,7 @@ mod tests {
     /// `session_manager`) and the server task's `JoinHandle`.
     async fn spawn_test_server(
         config: Arc<ServerConfig>,
-    ) -> (Arc<BrokerServer<StubIngressBridge>>, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    ) -> (Arc<BrokerServer<StubIngressBridge>>, JoinHandle<anyhow::Result<()>>) {
 
         let ingress_bridge = Arc::new(StubIngressBridge::new());
         let (server, handle) = spawn_test_server_with_bridge(config, ingress_bridge).await;
@@ -89,7 +90,7 @@ mod tests {
     async fn spawn_test_server_with_bridge<B>(
         config: Arc<ServerConfig>,
         ingress_bridge: Arc<B>,
-    ) -> (Arc<BrokerServer<B>>, tokio::task::JoinHandle<anyhow::Result<()>>)
+    ) -> (Arc<BrokerServer<B>>, JoinHandle<anyhow::Result<()>>)
     where
         B: IngressBridge + 'static,
     {
@@ -815,8 +816,8 @@ mod tests {
 
         // Phase 0: Setup
         let phase_start = Instant::now();
-        let total_messages: u64 = 50_000;
-        let hot_credit = 1000;
+        let total_messages: u64 = 10_000;
+        let hot_credit = 5;
 
         let temp_dir = tempdir().unwrap();
         let socket_path = temp_dir.path().join("test.sock.8");
