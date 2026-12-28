@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 mod integration_tests {
-    use bytes::{Bytes, Buf};
+    use bytes::Bytes;
     use std::sync::Arc;
     
     use super::super::{SessionState, UnackedBuffer};

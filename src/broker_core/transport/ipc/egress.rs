@@ -11,7 +11,6 @@ use bytes::Bytes;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
-use tokio::task::yield_now;
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::Message;
@@ -197,6 +196,7 @@ impl CreditCoalescer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::task::yield_now;
 
     fn nz(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()

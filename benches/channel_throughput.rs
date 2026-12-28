@@ -169,6 +169,7 @@ async fn server_responder(stream: UnixStream, limits: ServerLimits) -> u64 {
     received
 }
 
+#[cfg(unix)]
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let limits = ServerLimits {

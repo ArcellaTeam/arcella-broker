@@ -60,7 +60,7 @@ use super::RegistryError;
 ///
 /// The waiter would then hang until timeout. Keeping the flag under the same
 /// mutex as the map makes the two operations mutually exclusive.
-struct Waiters {
+pub(crate) struct Waiters {
     /// Set to `true` when the listener has terminated (or the dispatcher dropped).
     closed: bool,
     /// `message_id` -> one-shot reply channel.
